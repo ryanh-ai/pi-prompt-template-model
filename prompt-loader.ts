@@ -1,11 +1,13 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import type { ThinkingLevel } from "@mariozechner/pi-agent-core";
-import { parseFrontmatter } from "@mariozechner/pi-coding-agent";
-import { parseChainDeclaration } from "./chain-parser.js";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { minimatch } from "minimatch";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { parseChainDeclaration } from "./chain-parser.ts";
 
-const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+const CONFIG_DIR_NAME = ".pi";
+const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const RESERVED_COMMAND_NAMES = new Set([
 	"chain-prompts",
 	"prompt-tool",
@@ -67,7 +69,7 @@ export interface PromptWithModel {
 	chain?: string;
 	chainContext?: "summary";
 	restore: boolean;
-	skill?: string;
+	skill?: string[];
 	thinking?: ThinkingLevel;
 	thinkingLevels?: ThinkingLevel[];
 	rotate?: boolean;
@@ -100,6 +102,14 @@ export interface PromptLoaderDiagnostic {
 export interface LoadPromptsWithModelResult {
 	prompts: Map<string, PromptWithModel>;
 	diagnostics: PromptLoaderDiagnostic[];
+}
+
+export interface LoadPromptsWithModelOptions {
+	includeProjectPrompts?: boolean;
+}
+
+export interface ResolveSkillPathOptions {
+	includeProjectSkills?: boolean;
 }
 
 function createDiagnostic(
@@ -145,6 +155,40 @@ function normalizeStringField(
 
 	const normalized = value.trim();
 	return normalized.length > 0 ? normalized : undefined;
+}
+
+function normalizeSkillNames(
+	value: unknown,
+	filePath: string,
+	source: PromptSource,
+	diagnostics: PromptLoaderDiagnostic[],
+): string[] | undefined {
+	if (value === undefined) return undefined;
+	const entries = typeof value === "string" ? [value] : value;
+	if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== "string")) {
+		diagnostics.push(
+			createDiagnostic(
+				"invalid-skill",
+				filePath,
+				source,
+				`Ignoring invalid skill value in ${filePath}: expected a string or an array of strings.`,
+			),
+		);
+		return undefined;
+	}
+
+	const skills: string[] = [];
+	const seen = new Set<string>();
+	for (const entry of entries) {
+		for (const item of entry.split(",")) {
+			const trimmed = item.trim();
+			const normalized = (trimmed.startsWith("skill:") ? trimmed.slice("skill:".length) : trimmed).trim();
+			if (!normalized || seen.has(normalized)) continue;
+			seen.add(normalized);
+			skills.push(normalized);
+		}
+	}
+	return skills.length > 0 ? skills : undefined;
 }
 
 function isValidModelSelectionSpec(spec: string): boolean {
@@ -232,104 +276,38 @@ function normalizeModelSpecs(
 	return models;
 }
 
-function normalizeRestore(
-	value: unknown,
-	filePath: string,
-	source: PromptSource,
-	diagnostics: PromptLoaderDiagnostic[],
-): boolean {
-	if (value === undefined) return true;
-	if (typeof value === "boolean") return value;
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase();
-		if (normalized === "true") return true;
-		if (normalized === "false") return false;
-	}
+const BOOLEAN_FRONTMATTER_VALUES = new Map<string, boolean>([
+	["true", true],
+	["false", false],
+]);
 
-	diagnostics.push(
-		createDiagnostic(
-			"invalid-restore",
-			filePath,
-			source,
-			`Using default restore=true for ${filePath}: frontmatter field "restore" must be true or false.`,
-		),
-	);
-	return true;
+function parseBooleanValue(value: unknown): boolean | undefined {
+	if (typeof value === "boolean") return value;
+	if (typeof value !== "string") return undefined;
+	return BOOLEAN_FRONTMATTER_VALUES.get(value.trim().toLowerCase());
 }
 
-function normalizeFresh(
+function normalizeBooleanField(
 	value: unknown,
+	field: "restore" | "fresh" | "rotate" | "boomerang" | "converge" | "worktree",
+	defaultValue: boolean,
 	filePath: string,
 	source: PromptSource,
 	diagnostics: PromptLoaderDiagnostic[],
 ): boolean {
-	if (value === undefined) return false;
-	if (typeof value === "boolean") return value;
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase();
-		if (normalized === "true") return true;
-		if (normalized === "false") return false;
-	}
+	if (value === undefined) return defaultValue;
+	const parsed = parseBooleanValue(value);
+	if (parsed !== undefined) return parsed;
 
 	diagnostics.push(
 		createDiagnostic(
-			"invalid-fresh",
+			`invalid-${field}`,
 			filePath,
 			source,
-			`Using default fresh=false for ${filePath}: frontmatter field "fresh" must be true or false.`,
+			`Using default ${field}=${defaultValue} for ${filePath}: frontmatter field "${field}" must be true or false.`,
 		),
 	);
-	return false;
-}
-
-function normalizeRotate(
-	value: unknown,
-	filePath: string,
-	source: PromptSource,
-	diagnostics: PromptLoaderDiagnostic[],
-): boolean {
-	if (value === undefined) return false;
-	if (typeof value === "boolean") return value;
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase();
-		if (normalized === "true") return true;
-		if (normalized === "false") return false;
-	}
-
-	diagnostics.push(
-		createDiagnostic(
-			"invalid-rotate",
-			filePath,
-			source,
-			`Using default rotate=false for ${filePath}: frontmatter field "rotate" must be true or false.`,
-		),
-	);
-	return false;
-}
-
-function normalizeBoomerang(
-	value: unknown,
-	filePath: string,
-	source: PromptSource,
-	diagnostics: PromptLoaderDiagnostic[],
-): boolean {
-	if (value === undefined) return false;
-	if (typeof value === "boolean") return value;
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase();
-		if (normalized === "true") return true;
-		if (normalized === "false") return false;
-	}
-
-	diagnostics.push(
-		createDiagnostic(
-			"invalid-boomerang",
-			filePath,
-			source,
-			`Using default boomerang=false for ${filePath}: frontmatter field "boomerang" must be true or false.`,
-		),
-	);
-	return false;
+	return defaultValue;
 }
 
 function normalizeLoop(
@@ -538,12 +516,8 @@ function normalizeDeterministicNonInteractive(
 	diagnostics: PromptLoaderDiagnostic[],
 ): boolean {
 	if (value === undefined) return true;
-	if (typeof value === "boolean") return value;
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase();
-		if (normalized === "true") return true;
-		if (normalized === "false") return false;
-	}
+	const parsed = parseBooleanValue(value);
+	if (parsed !== undefined) return parsed;
 
 	diagnostics.push(
 		createDiagnostic(
@@ -1068,56 +1042,6 @@ function pushLegacyCompareFieldDiagnostic(
 	);
 }
 
-function normalizeConverge(
-	value: unknown,
-	filePath: string,
-	source: PromptSource,
-	diagnostics: PromptLoaderDiagnostic[],
-): boolean {
-	if (value === undefined) return true;
-	if (typeof value === "boolean") return value;
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase();
-		if (normalized === "true") return true;
-		if (normalized === "false") return false;
-	}
-
-	diagnostics.push(
-		createDiagnostic(
-			"invalid-converge",
-			filePath,
-			source,
-			`Using default converge=true for ${filePath}: frontmatter field "converge" must be true or false.`,
-		),
-	);
-	return true;
-}
-
-function normalizeWorktree(
-	value: unknown,
-	filePath: string,
-	source: PromptSource,
-	diagnostics: PromptLoaderDiagnostic[],
-): boolean {
-	if (value === undefined) return false;
-	if (typeof value === "boolean") return value;
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase();
-		if (normalized === "true") return true;
-		if (normalized === "false") return false;
-	}
-
-	diagnostics.push(
-		createDiagnostic(
-			"invalid-worktree",
-			filePath,
-			source,
-			`Using default worktree=false for ${filePath}: frontmatter field "worktree" must be true or false.`,
-		),
-	);
-	return false;
-}
-
 function normalizeSubagent(
 	value: unknown,
 	filePath: string,
@@ -1202,12 +1126,8 @@ function normalizeInheritContext(
 	diagnostics: PromptLoaderDiagnostic[],
 ): boolean {
 	if (value === undefined) return false;
-	if (typeof value === "boolean") return value;
-	if (typeof value === "string") {
-		const normalized = value.trim().toLowerCase();
-		if (normalized === "true") return true;
-		if (normalized === "false") return false;
-	}
+	const parsed = parseBooleanValue(value);
+	if (parsed !== undefined) return parsed;
 
 	diagnostics.push(
 		createDiagnostic(
@@ -1343,12 +1263,201 @@ function normalizeThinkingLevels(
 	return levels.map((level) => level.toLowerCase() as ThinkingLevel);
 }
 
+interface ConfiguredPromptPath {
+	rawPath: string;
+	resolvedPath: string;
+	settingsPath: string;
+	source: PromptSource;
+	baseDir: string;
+	patterns: string[];
+}
+
+interface ConfiguredPromptPaths {
+	paths: ConfiguredPromptPath[];
+	patterns: string[];
+}
+
+function expandConfiguredPromptPath(rawPath: string, baseDir: string): string {
+	const trimmed = rawPath.trim();
+	const expanded = trimmed === "~" ? homedir() : trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : trimmed;
+	return isAbsolute(expanded) ? resolve(expanded) : resolve(baseDir, expanded);
+}
+
+function isSettingsPromptPattern(value: string): boolean {
+	return value.startsWith("!") || value.startsWith("+") || value.startsWith("-") || value.includes("*") || value.includes("?");
+}
+
+function isSettingsPromptOverridePattern(value: string): boolean {
+	return value.startsWith("!") || value.startsWith("+") || value.startsWith("-");
+}
+
+function toPosixPath(path: string): string {
+	return path.replace(/\\/g, "/");
+}
+
+function normalizeExactPromptPattern(pattern: string): string {
+	const normalized = pattern.startsWith("./") || pattern.startsWith(".\\") ? pattern.slice(2) : pattern;
+	return toPosixPath(normalized);
+}
+
+function matchesPromptPattern(filePath: string, pattern: string, baseDir: string): boolean {
+	const normalizedPattern = toPosixPath(pattern);
+	const rel = toPosixPath(relative(baseDir, filePath));
+	const name = basename(filePath);
+	const filePathPosix = toPosixPath(filePath);
+	return [rel, name, filePathPosix].some((candidate) => minimatch(candidate, normalizedPattern));
+}
+
+function matchesExactPromptPattern(filePath: string, pattern: string, baseDir: string): boolean {
+	const normalizedPattern = normalizeExactPromptPattern(pattern);
+	const rel = toPosixPath(relative(baseDir, filePath));
+	const filePathPosix = toPosixPath(filePath);
+	return normalizedPattern === rel || normalizedPattern === filePathPosix;
+}
+
+function shouldLoadPromptFile(filePath: string, patterns: string[], baseDir: string): boolean {
+	const includes: string[] = [];
+	const excludes: string[] = [];
+	const forceIncludes: string[] = [];
+	const forceExcludes: string[] = [];
+
+	for (const pattern of patterns) {
+		if (pattern.startsWith("+")) {
+			forceIncludes.push(pattern.slice(1));
+		} else if (pattern.startsWith("-")) {
+			forceExcludes.push(pattern.slice(1));
+		} else if (pattern.startsWith("!")) {
+			excludes.push(pattern.slice(1));
+		} else {
+			includes.push(pattern);
+		}
+	}
+
+	let enabled = includes.length === 0 || includes.some((pattern) => matchesPromptPattern(filePath, pattern, baseDir));
+	if (excludes.some((pattern) => matchesPromptPattern(filePath, pattern, baseDir))) enabled = false;
+	if (forceIncludes.some((pattern) => matchesExactPromptPattern(filePath, pattern, baseDir))) enabled = true;
+	if (forceExcludes.some((pattern) => matchesExactPromptPattern(filePath, pattern, baseDir))) enabled = false;
+	return enabled;
+}
+
+function createPromptFileFilter(patterns: string[], baseDir: string): ((filePath: string) => boolean) | undefined {
+	return patterns.length === 0 ? undefined : (filePath) => shouldLoadPromptFile(filePath, patterns, baseDir);
+}
+
+function loadConfiguredPromptPaths(
+	settingsPath: string,
+	source: PromptSource,
+	baseDir: string,
+	diagnostics: PromptLoaderDiagnostic[],
+): ConfiguredPromptPaths {
+	if (!existsSync(settingsPath)) return { paths: [], patterns: [] };
+
+	let rawSettings: string;
+	try {
+		rawSettings = readFileSync(settingsPath, "utf-8");
+	} catch (error) {
+		diagnostics.push(
+			createDiagnostic(
+				"unreadable-settings",
+				settingsPath,
+				source,
+				`Skipping prompt settings at ${settingsPath}: ${error instanceof Error ? error.message : String(error)}.`,
+			),
+		);
+		return { paths: [], patterns: [] };
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawSettings);
+	} catch (error) {
+		diagnostics.push(
+			createDiagnostic(
+				"invalid-settings-json",
+				settingsPath,
+				source,
+				`Skipping prompt settings at ${settingsPath}: ${error instanceof Error ? error.message : String(error)}.`,
+			),
+		);
+		return { paths: [], patterns: [] };
+	}
+
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		diagnostics.push(
+			createDiagnostic(
+				"invalid-settings",
+				settingsPath,
+				source,
+				`Skipping prompt settings at ${settingsPath}: settings must be a JSON object.`,
+			),
+		);
+		return { paths: [], patterns: [] };
+	}
+
+	const prompts = (parsed as Record<string, unknown>).prompts;
+	if (prompts === undefined) return { paths: [], patterns: [] };
+	if (!Array.isArray(prompts)) {
+		diagnostics.push(
+			createDiagnostic(
+				"invalid-settings-prompts",
+				settingsPath,
+				source,
+				`Ignoring prompts in ${settingsPath}: expected "prompts" to be an array of strings.`,
+			),
+		);
+		return { paths: [], patterns: [] };
+	}
+
+	const configuredPaths: Omit<ConfiguredPromptPath, "patterns">[] = [];
+	const patterns: string[] = [];
+	for (let index = 0; index < prompts.length; index++) {
+		const rawPath = prompts[index];
+		if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+			diagnostics.push(
+				createDiagnostic(
+					"invalid-settings-prompt-entry",
+					settingsPath,
+					source,
+					`Ignoring prompts[${index}] in ${settingsPath}: expected a non-empty string.`,
+				),
+			);
+			continue;
+		}
+
+		const trimmed = rawPath.trim();
+		if (isSettingsPromptPattern(trimmed)) {
+			patterns.push(trimmed);
+			continue;
+		}
+		configuredPaths.push({
+			rawPath: trimmed,
+			resolvedPath: expandConfiguredPromptPath(trimmed, baseDir),
+			settingsPath,
+			source,
+			baseDir,
+		});
+	}
+
+	return { paths: configuredPaths.map((path) => ({ ...path, patterns })), patterns };
+}
+
+function canonicalizePromptFile(filePath: string): string {
+	try {
+		return realpathSync(filePath);
+	} catch {
+		return resolve(filePath);
+	}
+}
+
 function loadPromptsWithModelFromDir(
 	dir: string,
 	source: PromptSource,
 	includePlainPrompts: boolean,
 	subdir = "",
 	visitedDirectories = new Set<string>(),
+	onlyFileName?: string,
+	seenFiles?: Set<string>,
+	shouldLoadFile?: (filePath: string) => boolean,
 ): { prompts: PromptWithModel[]; diagnostics: PromptLoaderDiagnostic[] } {
 	const prompts: PromptWithModel[] = [];
 	const diagnostics: PromptLoaderDiagnostic[] = [];
@@ -1390,6 +1499,7 @@ function loadPromptsWithModelFromDir(
 		const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => lexicalCompare(a.name, b.name));
 
 		for (const entry of entries) {
+			if (onlyFileName && entry.name !== onlyFileName) continue;
 			const fullPath = join(dir, entry.name);
 
 			let isFile = entry.isFile();
@@ -1413,14 +1523,19 @@ function loadPromptsWithModelFromDir(
 			}
 
 			if (isDirectory) {
+				if (onlyFileName) continue;
 				const nextSubdir = subdir ? `${subdir}:${entry.name}` : entry.name;
-				const nested = loadPromptsWithModelFromDir(fullPath, source, includePlainPrompts, nextSubdir, visitedDirectories);
+				const nested = loadPromptsWithModelFromDir(fullPath, source, includePlainPrompts, nextSubdir, visitedDirectories, undefined, seenFiles, shouldLoadFile);
 				prompts.push(...nested.prompts);
 				diagnostics.push(...nested.diagnostics);
 				continue;
 			}
 
 			if (!isFile || !entry.name.endsWith(".md")) continue;
+			if (shouldLoadFile && !shouldLoadFile(fullPath)) continue;
+			const canonicalFile = canonicalizePromptFile(fullPath);
+			if (seenFiles?.has(canonicalFile)) continue;
+			seenFiles?.add(canonicalFile);
 
 			try {
 				const rawContent = readFileSync(fullPath, "utf-8");
@@ -1640,7 +1755,7 @@ function loadPromptsWithModelFromDir(
 				const parsedModels = chain ? [] : normalizeModelSpecs(frontmatter.model, fullPath, source, diagnostics);
 				if (!chain && hasModelField && !parsedModels) continue;
 				const models = chain ? [] : (parsedModels ?? []);
-				const rotate = chain ? false : normalizeRotate(frontmatter.rotate, fullPath, source, diagnostics);
+				const rotate = chain ? false : normalizeBooleanField(frontmatter.rotate, "rotate", false, fullPath, source, diagnostics);
 
 				const name = entry.name.slice(0, -3);
 				if (RESERVED_COMMAND_NAMES.has(name)) {
@@ -1658,7 +1773,7 @@ function loadPromptsWithModelFromDir(
 				const safeInheritContext = subagent !== undefined && inheritContext;
 				const safeCwd = (chain || subagent !== undefined || hasLineup) ? cwd : undefined;
 				const description = normalizeStringField("description", frontmatter.description, fullPath, source, diagnostics) ?? "";
-				const skill = chain ? undefined : normalizeStringField("skill", frontmatter.skill, fullPath, source, diagnostics);
+				const skill = chain ? undefined : normalizeSkillNames(frontmatter.skill, fullPath, source, diagnostics);
 				let thinking: ThinkingLevel | undefined;
 				let thinkingLevels: ThinkingLevel[] | undefined;
 				if (!chain) {
@@ -1668,11 +1783,11 @@ function loadPromptsWithModelFromDir(
 						thinking = normalizeThinking(frontmatter.thinking, fullPath, source, diagnostics);
 					}
 				}
-				const restore = normalizeRestore(frontmatter.restore, fullPath, source, diagnostics);
-				const fresh = normalizeFresh(frontmatter.fresh, fullPath, source, diagnostics);
+				const restore = normalizeBooleanField(frontmatter.restore, "restore", true, fullPath, source, diagnostics);
+				const fresh = normalizeBooleanField(frontmatter.fresh, "fresh", false, fullPath, source, diagnostics);
 				const loop = normalizeLoop(frontmatter.loop, fullPath, source, diagnostics);
-				const converge = normalizeConverge(frontmatter.converge, fullPath, source, diagnostics);
-				let boomerang = normalizeBoomerang(frontmatter.boomerang, fullPath, source, diagnostics);
+				const converge = normalizeBooleanField(frontmatter.converge, "converge", true, fullPath, source, diagnostics);
+				let boomerang = normalizeBooleanField(frontmatter.boomerang, "boomerang", false, fullPath, source, diagnostics);
 				if (chain && boomerang) {
 					diagnostics.push(
 						createDiagnostic(
@@ -1696,7 +1811,7 @@ function loadPromptsWithModelFromDir(
 					deterministic = undefined;
 				}
 				const worktreeInput = hasBestOfN ? bestOfN?.worktree : frontmatter.worktree;
-				const worktree = normalizeWorktree(worktreeInput, fullPath, source, diagnostics);
+				const worktree = normalizeBooleanField(worktreeInput, "worktree", false, fullPath, source, diagnostics);
 				let safeWorktree: boolean | undefined;
 				if (worktree) {
 					if (chain) {
@@ -1802,11 +1917,73 @@ function loadPromptsWithModelFromDir(
 	return { prompts, diagnostics };
 }
 
-export function loadPromptsWithModel(cwd: string, includePlainPrompts = false): LoadPromptsWithModelResult {
-	const globalDir = join(homedir(), ".pi", "agent", "prompts");
-	const projectDir = resolve(cwd, ".pi", "prompts");
+function loadPromptsWithModelFromConfiguredPath(
+	configuredPath: ConfiguredPromptPath,
+	includePlainPrompts: boolean,
+	seenFiles: Set<string>,
+): { prompts: PromptWithModel[]; diagnostics: PromptLoaderDiagnostic[] } {
+	const diagnostics: PromptLoaderDiagnostic[] = [];
+	const { rawPath, resolvedPath, settingsPath, source, baseDir, patterns } = configuredPath;
+	const shouldLoadFile = createPromptFileFilter(patterns, baseDir);
+
+	if (!existsSync(resolvedPath)) {
+		diagnostics.push(
+			createDiagnostic(
+				"missing-prompt-path",
+				resolvedPath,
+				source,
+				`Skipping configured prompt path ${JSON.stringify(rawPath)} from ${settingsPath}: resolved path ${resolvedPath} does not exist.`,
+			),
+		);
+		return { prompts: [], diagnostics };
+	}
+
+	let stats: ReturnType<typeof statSync>;
+	try {
+		stats = statSync(resolvedPath);
+	} catch (error) {
+		diagnostics.push(
+			createDiagnostic(
+				"unreadable-prompt-path",
+				resolvedPath,
+				source,
+				`Skipping configured prompt path ${JSON.stringify(rawPath)} from ${settingsPath}: ${error instanceof Error ? error.message : String(error)}.`,
+			),
+		);
+		return { prompts: [], diagnostics };
+	}
+
+	if (stats.isDirectory()) {
+		return loadPromptsWithModelFromDir(resolvedPath, source, includePlainPrompts, "", new Set<string>(), undefined, seenFiles, shouldLoadFile);
+	}
+
+	if (!stats.isFile() || !resolvedPath.endsWith(".md")) {
+		diagnostics.push(
+			createDiagnostic(
+				"invalid-prompt-path",
+				resolvedPath,
+				source,
+				`Skipping configured prompt path ${JSON.stringify(rawPath)} from ${settingsPath}: expected a directory or .md file.`,
+			),
+		);
+		return { prompts: [], diagnostics };
+	}
+
+	return loadPromptsWithModelFromDir(dirname(resolvedPath), source, includePlainPrompts, "", new Set<string>(), basename(resolvedPath), seenFiles, shouldLoadFile);
+}
+
+export function loadPromptsWithModel(
+	cwd: string,
+	includePlainPrompts = false,
+	options: LoadPromptsWithModelOptions = {},
+): LoadPromptsWithModelResult {
+	const agentDir = getAgentDir();
+	const globalDir = join(agentDir, "prompts");
+	const projectBaseDir = resolve(cwd, CONFIG_DIR_NAME);
+	const projectDir = join(projectBaseDir, "prompts");
 	const promptMap = new Map<string, PromptWithModel>();
 	const diagnostics: PromptLoaderDiagnostic[] = [];
+	const seenPromptFiles = new Set<string>();
 
 	function addPrompt(prompt: PromptWithModel) {
 		const existing = promptMap.get(prompt.name);
@@ -1824,23 +2001,34 @@ export function loadPromptsWithModel(cwd: string, includePlainPrompts = false): 
 					`Skipping ${prompt.source} prompt template "${prompt.name}" at ${prompt.filePath} because it conflicts with ${existing.filePath}.`,
 				),
 			);
-			return;
 		}
-
-		promptMap.set(prompt.name, prompt);
 	}
 
-	const globalResult = loadPromptsWithModelFromDir(globalDir, "user", includePlainPrompts);
-	diagnostics.push(...globalResult.diagnostics);
-	for (const prompt of globalResult.prompts) {
-		addPrompt(prompt);
+	function addResult(result: { prompts: PromptWithModel[]; diagnostics: PromptLoaderDiagnostic[] }) {
+		diagnostics.push(...result.diagnostics);
+		for (const prompt of result.prompts) {
+			addPrompt(prompt);
+		}
 	}
 
-	const projectResult = loadPromptsWithModelFromDir(projectDir, "project", includePlainPrompts);
-	diagnostics.push(...projectResult.diagnostics);
-	for (const prompt of projectResult.prompts) {
-		addPrompt(prompt);
+	const includeProjectPrompts = options.includeProjectPrompts !== false;
+	const projectSettingsPaths = includeProjectPrompts
+		? loadConfiguredPromptPaths(join(projectBaseDir, "settings.json"), "project", projectBaseDir, diagnostics)
+		: { paths: [], patterns: [] };
+	const globalSettingsPaths = loadConfiguredPromptPaths(join(agentDir, "settings.json"), "user", agentDir, diagnostics);
+	const projectDefaultFilter = createPromptFileFilter(projectSettingsPaths.patterns.filter(isSettingsPromptOverridePattern), projectBaseDir);
+	const globalDefaultFilter = createPromptFileFilter(globalSettingsPaths.patterns.filter(isSettingsPromptOverridePattern), agentDir);
+
+	if (includeProjectPrompts) {
+		for (const configuredPath of projectSettingsPaths.paths) {
+			addResult(loadPromptsWithModelFromConfiguredPath(configuredPath, includePlainPrompts, seenPromptFiles));
+		}
+		addResult(loadPromptsWithModelFromDir(projectDir, "project", includePlainPrompts, "", new Set<string>(), undefined, seenPromptFiles, projectDefaultFilter));
 	}
+	for (const configuredPath of globalSettingsPaths.paths) {
+		addResult(loadPromptsWithModelFromConfiguredPath(configuredPath, includePlainPrompts, seenPromptFiles));
+	}
+	addResult(loadPromptsWithModelFromDir(globalDir, "user", includePlainPrompts, "", new Set<string>(), undefined, seenPromptFiles, globalDefaultFilter));
 
 	return { prompts: promptMap, diagnostics };
 }
@@ -1860,7 +2048,7 @@ export function buildPromptCommandDescription(prompt: PromptWithModel): string {
 	}
 	const modelLabel = prompt.models.length > 0 ? prompt.models.map((model) => model.split("/").pop() || model).join("|") : "current";
 	const rotateLabel = prompt.rotate ? " rotate" : "";
-	const skillLabel = prompt.skill ? ` +${prompt.skill}` : "";
+	const skillLabel = prompt.skill ? ` +${prompt.skill.join(",")}` : "";
 	const thinkingValue = prompt.thinkingLevels ? prompt.thinkingLevels.join(",") : prompt.thinking;
 	const thinkingLabel = thinkingValue ? ` ${thinkingValue}` : "";
 	const loopLabel = prompt.loop !== undefined ? ` loop:${prompt.loop === null ? "unlimited" : prompt.loop}` : "";
@@ -1908,19 +2096,25 @@ function findFirstExisting(paths: string[]): string | undefined {
 	return undefined;
 }
 
-export function resolveSkillPath(skillName: string, cwd: string): string | undefined {
+export function resolveSkillPath(
+	skillName: string,
+	cwd: string,
+	options: ResolveSkillPathOptions = {},
+): string | undefined {
 	const projectDir = resolve(cwd);
 
-	const projectPiSkill = findFirstExisting(getSkillCandidates(resolve(projectDir, ".pi", "skills"), skillName));
-	if (projectPiSkill) return projectPiSkill;
+	if (options.includeProjectSkills !== false) {
+		const projectPiSkill = findFirstExisting(getSkillCandidates(resolve(projectDir, CONFIG_DIR_NAME, "skills"), skillName));
+		if (projectPiSkill) return projectPiSkill;
 
-	const repoRoot = findRepoRoot(projectDir);
-	for (const dir of walkAncestors(projectDir, repoRoot)) {
-		const projectAgentsSkill = findFirstExisting(getSkillCandidates(join(dir, ".agents", "skills"), skillName));
-		if (projectAgentsSkill) return projectAgentsSkill;
+		const repoRoot = findRepoRoot(projectDir);
+		for (const dir of walkAncestors(projectDir, repoRoot)) {
+			const projectAgentsSkill = findFirstExisting(getSkillCandidates(join(dir, ".agents", "skills"), skillName));
+			if (projectAgentsSkill) return projectAgentsSkill;
+		}
 	}
 
-	const globalPiSkill = findFirstExisting(getSkillCandidates(join(homedir(), ".pi", "agent", "skills"), skillName));
+	const globalPiSkill = findFirstExisting(getSkillCandidates(join(getAgentDir(), "skills"), skillName));
 	if (globalPiSkill) return globalPiSkill;
 
 	return findFirstExisting(getSkillCandidates(join(homedir(), ".agents", "skills"), skillName));

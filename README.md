@@ -47,7 +47,20 @@ skill: tmux
 Start a Python REPL session and help me debug: $@
 ```
 
-Run `/debug-python some issue` and the agent switches to Sonnet, receives the tmux skill as context, and starts working. When it finishes, your previous model is restored.
+Run `/debug-python some issue` and the agent switches to Sonnet, receives the tmux skill as context, and starts working. When it finishes, your previous model is restored. If Pi is compacting or finishing a turn, the slash command waits until the session can accept the generated prompt.
+
+## Prompt Discovery
+
+The extension scans the default prompt directories and the same local prompt paths Pi loads from `settings.json`:
+
+- User defaults: `~/.pi/agent/prompts/`
+- Project defaults: `<cwd>/.pi/prompts/`
+- User settings: `~/.pi/agent/settings.json` `prompts` entries
+- Project settings: `<cwd>/.pi/settings.json` `prompts` entries
+
+Settings entries may point at directories or individual `.md` files. Absolute paths and `~/...` work. Relative user settings paths resolve from `~/.pi/agent`; relative project settings paths resolve from `<cwd>/.pi`. Pattern entries follow Pi's settings behavior: glob-style entries filter configured prompt paths, and `!`, `+`, or `-` entries exclude or force exact matches.
+
+Precedence follows Pi's local-resource order: project settings, project defaults, user settings, then user defaults. If the same file is reachable through both settings and a default directory, it is loaded once by canonical path. Malformed settings files or invalid configured paths produce warnings while the rest of discovery continues.
 
 ## Frontmatter Reference
 
@@ -58,8 +71,8 @@ All fields are optional. Templates that don't use any extension features (no `mo
 | Field | Default | What it does |
 |-------|---------|--------------|
 | `model` | current session model | Which model to use. Accepts a single model, a `provider/model-id` pair, or a comma-separated fallback list (see [Model Format](#model-format)). Ignored when `chain` is set. |
-| `skill` | — | Injects a skill's content as a context message before the agent handles your task. No extra round-trip — the agent gets the expertise immediately. See [Skill Resolution](#skill-resolution). |
-| `thinking` | — | Thinking level for the model: `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`. |
+| `skill` | — | Loads one or more skills. Accepts one name, comma-separated names, or a YAML array; each entry may use the optional `skill:` prefix. Inline runs inject the full content before the agent turn, while delegated runs bind resolved name/path metadata to the outbound request. See [Skill Resolution](#skill-resolution). |
+| `thinking` | — | Thinking level for the model: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
 | `description` | — | Short text shown next to the command in autocomplete. |
 | `chain` | — | Declares a reusable pipeline of templates (`step -> step`). When set, the body is ignored. See [Chain Templates](#chain-templates). |
 | `chainContext` | — | Chain templates only. Set to `summary` so delegated steps receive a compact summary of what previous steps did. Steps with `inheritContext: true` are excluded. See [Chain context for delegated steps](#chain-context-for-delegated-steps). |
@@ -139,22 +152,25 @@ skill: surf
 $@
 ```
 
-The skill content is injected as a context message before the agent processes your task. No decision-making, no tool call — immediate expertise. If the skill file can't be found, the command fails fast instead of running without it.
+For inline runs, every skill is resolved first and its full content is injected in a separate `<skill name="...">` block within one context message before the agent processes your task. For single delegated runs, skill bodies are not prepended to the task; the outbound pi-subagents request uses the versioned `skill` field with resolved skill names. Parallel delegated runs also resolve every declared skill before emitting the request and carry name-only `skill` metadata per task for compatible bridges. If any declared skill can't be found or read, the command fails before the inline turn or delegated request starts.
 
 ### Skill Resolution
 
-The `skill` field accepts a bare name or a `skill:` prefix:
+The `skill` field accepts one name, comma-separated names, or a YAML array. Entries are trimmed, empty entries are dropped, duplicates keep their first position, and each entry may use a `skill:` prefix:
 
 ```yaml
 skill: tmux
-skill: skill:tmux    # equivalent
+skill: tmux, skill:browser
+skill:
+  - tmux
+  - skill:browser
 ```
 
 Resolution order:
 
 1. Registered skill commands from `pi.getCommands()` (source: `"skill"`)
-2. `<cwd>/.pi/skills/<name>/SKILL.md` or `<cwd>/.pi/skills/<name>.md`
-3. `.agents/skills` in the current directory and ancestors (up to the git root)
+2. `<cwd>/.pi/skills/<name>/SKILL.md` or `<cwd>/.pi/skills/<name>.md` when project trust is enabled
+3. `.agents/skills` in the current directory and ancestors (up to the git root) when project trust is enabled
 4. `~/.pi/agent/skills/<name>/SKILL.md` or `~/.pi/agent/skills/<name>.md`
 5. `~/.agents/skills/<name>/SKILL.md` or `~/.agents/skills/<name>.md`
 
@@ -230,7 +246,7 @@ inheritContext: true
 Audit this diff for correctness and edge cases: $@
 ```
 
-`inheritContext: true` forks the current conversation so the subagent has full context. Without it, the subagent starts fresh.
+`inheritContext: true` forks the current conversation so the subagent has full context. Without it, the subagent starts fresh. Declared skills are resolved against the delegated `cwd` and sent as skill names on the delegation request; their bodies are never prepended to delegated task text.
 
 To force a subagent into a specific working directory, add `cwd`:
 
@@ -524,7 +540,7 @@ Model, thinking level, and skill are maintained throughout. If `restore: true` (
 ```markdown
 ---
 model: claude-opus-4-6, gpt-5.4, gpt-5.3-codex
-thinking: high, xhigh, off
+thinking: high, max, off
 loop: 9
 rotate: true
 fresh: true
@@ -532,7 +548,7 @@ fresh: true
 Review and fix issues in this codebase.
 ```
 
-Iteration 1 runs Opus + `high`, iteration 2 runs GPT-5.4 + `xhigh`, iteration 3 runs Codex + `off`, then wraps back to Opus. The status bar shows which model is active: `loop 2/9 · gpt-5.4 xhigh`.
+Iteration 1 runs Opus + `high`, iteration 2 runs GPT-5.4 + `max`, iteration 3 runs Codex + `off`, then wraps back to Opus. The status bar shows which model is active: `loop 2/9 · gpt-5.4 max`.
 
 This is especially useful for [ralph-style loops](https://ghuntley.com/ralph/) where different models catch different things. The `subagent` examples below require [pi-subagents](https://github.com/nicobailon/pi-subagents/). A single-model ralph loop that delegates with fresh context each iteration:
 
@@ -552,7 +568,7 @@ Add `rotate` and multiple models to cycle different perspectives on each pass:
 ```markdown
 ---
 model: claude-opus-4-6, gpt-5.4, gpt-5.3-codex
-thinking: xhigh, high, high
+thinking: max, high, high
 loop: 9
 rotate: true
 fresh: true
@@ -566,7 +582,7 @@ Each iteration gets fresh context, a different model, and its own thinking level
 `thinking` pairing with `rotate: true`:
 
 - Single value (`thinking: high`) — applied to every model.
-- Comma-separated (`thinking: high, xhigh, off`) — positional, must match the number of models.
+- Comma-separated (`thinking: high, max, off`) — positional, must match the number of models.
 - Omitted — each iteration inherits the session default.
 
 Without `loop`, `rotate` has no effect and comma-separated `model` keeps normal fallback behavior.
@@ -762,7 +778,7 @@ The model switches, skill is injected, the agent responds, and output goes to st
 ---
 description: Deep code analysis with extended thinking
 model: claude-sonnet-4-20250514
-thinking: high
+thinking: max
 ---
 Analyze this code thoroughly, considering edge cases and potential issues: $@
 ```

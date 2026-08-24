@@ -1,19 +1,79 @@
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-
 export const PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT = "prompt-template:subagent:request";
 export const PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT = "prompt-template:subagent:started";
 export const PROMPT_TEMPLATE_SUBAGENT_RESPONSE_EVENT = "prompt-template:subagent:response";
 export const PROMPT_TEMPLATE_SUBAGENT_UPDATE_EVENT = "prompt-template:subagent:update";
 export const PROMPT_TEMPLATE_SUBAGENT_CANCEL_EVENT = "prompt-template:subagent:cancel";
 export const PROMPT_TEMPLATE_SUBAGENT_MESSAGE_TYPE = "prompt-template-subagent";
+export const PROMPT_TEMPLATE_PROMPT_STARTED_EVENT = "prompt-template:prompt:started";
+export const PROMPT_TEMPLATE_PROMPT_FINISHED_EVENT = "prompt-template:prompt:finished";
+export const PROMPT_TEMPLATE_PROMPT_PROTOCOL_VERSION = 1 as const;
+export const PROMPT_TEMPLATE_PROMPT_INVOKE_REQUEST_EVENT = "prompt-template:prompt:invoke";
+export const PROMPT_TEMPLATE_PROMPT_INVOKE_ACK_EVENT = "prompt-template:prompt:invoke:ack";
+export const PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION = 1 as const;
 export const DEFAULT_SUBAGENT_NAME = "delegate";
+
+export type PromptTemplatePromptStatus = "completed" | "failed" | "cancelled";
+
+export interface PromptTemplatePromptStarted {
+	protocolVersion: typeof PROMPT_TEMPLATE_PROMPT_PROTOCOL_VERSION;
+	runId: string;
+	name: string;
+}
+
+export interface PromptTemplatePromptFinished {
+	protocolVersion: typeof PROMPT_TEMPLATE_PROMPT_PROTOCOL_VERSION;
+	runId: string;
+	name: string;
+	status: PromptTemplatePromptStatus;
+	changed: boolean;
+	lastText?: string;
+}
+
+export type PromptTemplatePromptInvokeRefusalReason =
+	| "busy"
+	| "chain-template"
+	| "invalid-request"
+	| "not-ready"
+	| "unknown-template"
+	| "unsupported-context";
+
+export interface PromptTemplatePromptInvokeRequest {
+	protocolVersion: typeof PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION;
+	requestId: string;
+	name: string;
+	args?: string;
+}
+
+export interface PromptTemplatePromptInvokeAccepted {
+	protocolVersion: typeof PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION;
+	requestId: string;
+	name: string;
+	accepted: true;
+	runId: string;
+}
+
+export interface PromptTemplatePromptInvokeRefused {
+	protocolVersion: typeof PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION;
+	requestId: string;
+	name: string;
+	accepted: false;
+	reason: PromptTemplatePromptInvokeRefusalReason;
+}
+
+export type PromptTemplatePromptInvokeAcknowledgement =
+	| PromptTemplatePromptInvokeAccepted
+	| PromptTemplatePromptInvokeRefused;
+
+export interface DelegatedSkillBinding {
+	name: string;
+	path: string;
+}
 
 export interface DelegatedSubagentTask {
 	agent: string;
 	task: string;
 	model?: string;
+	skill?: string[];
 	cwd?: string;
 }
 
@@ -26,12 +86,16 @@ export interface DelegatedSubagentParallelResult {
 
 export interface DelegatedSubagentRequest {
 	requestId: string;
+	ownerRunId?: string;
+	nodeId?: string;
 	agent: string;
 	task: string;
 	tasks?: DelegatedSubagentTask[];
 	context: "fresh" | "fork";
 	model: string;
+	skill?: string[];
 	cwd: string;
+	result?: { kind: "text" };
 	worktree?: boolean;
 }
 
@@ -47,6 +111,20 @@ export interface DelegatedSubagentResponse {
 	contentText?: string;
 	isError: boolean;
 	errorText?: string;
+	changed?: boolean;
+}
+
+export interface StructuredSubagentDelegationResponse {
+	requestId: string;
+	ownerRunId?: string;
+	nodeId?: string;
+	status: string;
+	error?: string;
+	agent?: string;
+	model?: string;
+	result?:
+		| { kind: "text"; text: string }
+		| { kind: "structured"; value: unknown };
 }
 
 export interface DelegatedSubagentUpdate {
@@ -93,66 +171,7 @@ export interface DelegatedSubagentLiveState {
 	updatedAt: number;
 }
 
-interface RuntimeAgent {
-	name: string;
-}
-
-interface DiscoverAgentsResult {
-	agents: RuntimeAgent[];
-}
-
-type DiscoverAgentsFn = (cwd: string, scope: "user" | "project" | "both") => DiscoverAgentsResult;
-
-export interface SubagentRuntime {
-	root: string;
-	discoverAgents: DiscoverAgentsFn;
-}
-
-let runtimeCache: SubagentRuntime | null = null;
 const delegatedLiveState = new Map<string, DelegatedSubagentLiveState>();
-
-function runtimeCandidates(cwd: string): string[] {
-	const fromEnv = process.env.PI_SUBAGENT_RUNTIME_ROOT?.trim();
-	if (fromEnv) return [resolve(fromEnv)];
-	const localSibling = resolve(dirname(fileURLToPath(import.meta.url)), "..", "pi-subagents");
-	return [
-		resolve(cwd, ".pi", "npm", "node_modules", "pi-subagents"),
-		localSibling,
-	];
-}
-
-function findSubagentRoot(cwd: string): string | undefined {
-	for (const candidate of runtimeCandidates(cwd)) {
-		if (existsSync(join(candidate, "agents.ts")) || existsSync(join(candidate, "agents.js"))) {
-			return candidate;
-		}
-	}
-	return undefined;
-}
-
-async function importRuntimeModule(root: string, baseName: string): Promise<unknown> {
-	const candidates = [
-		join(root, `${baseName}.ts`),
-		join(root, `${baseName}.mts`),
-		join(root, `${baseName}.js`),
-		join(root, `${baseName}.mjs`),
-	];
-
-	let lastError: unknown;
-	for (const filePath of candidates) {
-		if (!existsSync(filePath)) continue;
-		try {
-			return await import(pathToFileURL(filePath).href);
-		} catch (error) {
-			lastError = error;
-		}
-	}
-
-	if (lastError !== undefined) {
-		throw lastError;
-	}
-	throw new Error(`Missing runtime module: ${baseName}`);
-}
 
 export function updateDelegatedLiveState(requestId: string, update: Partial<DelegatedSubagentLiveState>): void {
 	const now = Date.now();
@@ -204,44 +223,10 @@ export function appendDelegatedLiveOutput(requestId: string, line?: string): voi
 }
 
 export function getDelegatedLiveState(requestId: string): DelegatedSubagentLiveState | undefined {
-	return delegatedLiveState.get(requestId);
+	const state = delegatedLiveState.get(requestId);
+	return state ? structuredClone(state) : undefined;
 }
 
 export function clearDelegatedLiveState(requestId: string): void {
 	delegatedLiveState.delete(requestId);
-}
-
-export async function ensureSubagentRuntime(cwd: string): Promise<SubagentRuntime> {
-	const root = findSubagentRoot(cwd);
-	if (!root) {
-		throw new Error(
-			"Delegated prompt execution requires pi-subagents. Install it with `pi install npm:pi-subagents` or set PI_SUBAGENT_RUNTIME_ROOT.",
-		);
-	}
-
-	if (runtimeCache && runtimeCache.root === root) {
-		return runtimeCache;
-	}
-
-	const module = await importRuntimeModule(root, "agents");
-	const discoverAgents = (module as { discoverAgents?: unknown }).discoverAgents;
-	if (typeof discoverAgents !== "function") {
-		throw new Error(`Invalid subagent runtime at ${root}: expected discoverAgents(cwd, scope).`);
-	}
-
-	runtimeCache = {
-		root,
-		discoverAgents: discoverAgents as DiscoverAgentsFn,
-	};
-	return runtimeCache;
-}
-
-export function resolveDelegatedAgent(runtime: SubagentRuntime, cwd: string, requested: string): string {
-	const discovered = runtime.discoverAgents(cwd, "both");
-	if (!discovered.agents.some((agent) => agent.name === requested)) {
-		throw new Error(
-			`Delegated subagent \`${requested}\` not found. Available agents: ${discovered.agents.map((a) => a.name).join(", ") || "none"}.`,
-		);
-	}
-	return requested;
 }

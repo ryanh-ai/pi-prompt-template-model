@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { executeSubagentPromptStep } from "../subagent-step.js";
+import { executeSubagentPromptStep } from "../subagent-step.ts";
 import {
 	PROMPT_TEMPLATE_SUBAGENT_CANCEL_EVENT,
 	PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT,
@@ -11,21 +11,11 @@ import {
 	PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT,
 	PROMPT_TEMPLATE_SUBAGENT_UPDATE_EVENT,
 	getDelegatedLiveState,
-} from "../subagent-runtime.js";
+} from "../subagent-runtime.ts";
 
-function withRuntime(
-	run: (root: string) => Promise<void>,
-	agentsSource = "export function discoverAgents(){ return { agents: [{ name: 'delegate' }, { name: 'reviewer' }] }; }",
-) {
+function withDelegationBridge(run: (root: string) => Promise<void>) {
 	const root = mkdtempSync(join(tmpdir(), "pi-prompt-subagent-step-"));
-	const runtimeRoot = join(root, "subagent");
-	mkdirSync(runtimeRoot, { recursive: true });
-	writeFileSync(join(runtimeRoot, "agents.js"), agentsSource);
-	const previous = process.env.PI_SUBAGENT_RUNTIME_ROOT;
-	process.env.PI_SUBAGENT_RUNTIME_ROOT = runtimeRoot;
 	return run(root).finally(() => {
-		if (previous === undefined) delete process.env.PI_SUBAGENT_RUNTIME_ROOT;
-		else process.env.PI_SUBAGENT_RUNTIME_ROOT = previous;
 		rmSync(root, { recursive: true, force: true });
 	});
 }
@@ -59,6 +49,9 @@ function createCtx(cwd: string) {
 	const model = { provider: "anthropic", id: "claude-sonnet-4-20250514" };
 	return {
 		cwd,
+		mode: "print",
+		scopedModels: [],
+		isProjectTrusted() { return true; },
 		hasUI: false,
 		model,
 		modelRegistry: {
@@ -106,6 +99,7 @@ function createCtx(cwd: string) {
 
 function createInteractiveCtx(cwd: string) {
 	const ctx = createCtx(cwd);
+	ctx.mode = "tui";
 	ctx.hasUI = true;
 	let terminalHandler: ((input: string) => { consume?: boolean; data?: string } | undefined) | undefined;
 	ctx.ui.onTerminalInput = (handler: (input: string) => { consume?: boolean; data?: string } | undefined) => {
@@ -132,7 +126,7 @@ const prompt = {
 } as any;
 
 test("executeSubagentPromptStep returns delegated change info", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
@@ -165,8 +159,56 @@ test("executeSubagentPromptStep returns delegated change info", async () => {
 	});
 });
 
+test("executeSubagentPromptStep uses structured skill requests and text responses", async () => {
+	await withDelegationBridge(async (root) => {
+		const pi = createPi();
+		const ctx = createCtx(root);
+		let delegatedRequest: any;
+
+		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
+			const request = data as any;
+			delegatedRequest = request;
+			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT, {
+				requestId: request.requestId,
+				ownerRunId: request.ownerRunId,
+				nodeId: request.nodeId,
+			});
+			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_RESPONSE_EVENT, {
+				requestId: request.requestId,
+				ownerRunId: request.ownerRunId,
+				nodeId: request.nodeId,
+				status: "completed",
+				agent: request.agent,
+				model: request.model,
+				result: { kind: "text", text: "Done from structured." },
+			});
+		});
+
+		const result = await executeSubagentPromptStep({
+			pi,
+			prompt: { ...prompt, skill: ["audit", "tmux"] },
+			args: [],
+			ctx,
+			currentModel: ctx.model,
+			resolveSkillBindings: () => [
+				{ name: "audit", path: join(root, "audit.md") },
+				{ name: "tmux", path: join(root, "tmux.md") },
+			],
+		});
+
+		assert.equal(delegatedRequest.ownerRunId, delegatedRequest.requestId);
+		assert.equal(delegatedRequest.nodeId, "single");
+		assert.deepEqual(delegatedRequest.result, { kind: "text" });
+		assert.deepEqual(delegatedRequest.skill, ["audit", "tmux"]);
+		assert.equal(delegatedRequest.version, undefined);
+		assert.equal(result?.text, "Done from structured.");
+		assert.equal(result?.changed, false);
+		assert.equal(pi.customMessages.length, 1);
+	});
+});
+
 test("executeSubagentPromptStep forwards prompt cwd to delegated request", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		const delegatedCwd = join(root, "delegated-cwd");
@@ -195,49 +237,54 @@ test("executeSubagentPromptStep forwards prompt cwd to delegated request", async
 	});
 });
 
-test("executeSubagentPromptStep resolves project agents from the delegated cwd", async () => {
-	await withRuntime(
-		async (root) => {
-			const pi = createPi();
-			const ctx = createCtx(join(root, "host-project"));
-			const delegatedCwd = join(root, "delegated-project");
-			mkdirSync(delegatedCwd, { recursive: true });
+test("executeSubagentPromptStep forwards custom agents to the loaded bridge", async () => {
+	await withDelegationBridge(async (root) => {
+		const pi = createPi();
+		const ctx = createCtx(join(root, "host-project"));
+		const delegatedCwd = join(root, "delegated-project");
+		mkdirSync(delegatedCwd, { recursive: true });
+		let requestAgent: string | undefined;
 
-			pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
-				const request = data as any;
-				pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT, { requestId: request.requestId });
-				pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_RESPONSE_EVENT, {
-					...request,
-					messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }],
-					isError: false,
-				});
+		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
+			const request = data as any;
+			requestAgent = request.agent;
+			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT, { requestId: request.requestId });
+			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_RESPONSE_EVENT, {
+				...request,
+				messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }],
+				isError: false,
 			});
+		});
 
-			const result = await executeSubagentPromptStep({
-				pi,
-				prompt: { ...prompt, subagent: "special", cwd: delegatedCwd },
-				args: [],
-				ctx,
-				currentModel: ctx.model,
-			});
-			assert.equal(result?.agent, "special");
-		},
-		"export function discoverAgents(cwd){ if (cwd.endsWith('delegated-project')) return { agents: [{ name: 'special' }] }; return { agents: [{ name: 'delegate' }] }; }",
-	);
+		const result = await executeSubagentPromptStep({
+			pi,
+			prompt: { ...prompt, subagent: "special", cwd: delegatedCwd },
+			args: [],
+			ctx,
+			currentModel: ctx.model,
+		});
+		assert.equal(requestAgent, "special");
+		assert.equal(result?.agent, "special");
+	});
 });
 
-test("executeSubagentPromptStep fails on delegated error response", async () => {
-	await withRuntime(async (root) => {
+test("executeSubagentPromptStep surfaces structured delegation errors", async () => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
 			const request = data as any;
-			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT, { requestId: request.requestId });
+			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT, {
+				requestId: request.requestId,
+				ownerRunId: request.ownerRunId,
+				nodeId: request.nodeId,
+			});
 			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_RESPONSE_EVENT, {
-				...request,
-				messages: [],
-				isError: true,
-				errorText: "boom",
+				requestId: request.requestId,
+				ownerRunId: request.ownerRunId,
+				nodeId: request.nodeId,
+				status: "invalid_request",
+				error: "Delegation ownerRunId is invalid.",
 			});
 		});
 
@@ -250,13 +297,13 @@ test("executeSubagentPromptStep fails on delegated error response", async () => 
 					ctx,
 					currentModel: ctx.model,
 				}),
-			/boom/,
+			/Delegation ownerRunId is invalid\./,
 		);
 	});
 });
 
 test("executeSubagentPromptStep fails when delegated response has no assistant text", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
@@ -284,7 +331,7 @@ test("executeSubagentPromptStep fails when delegated response has no assistant t
 });
 
 test("executeSubagentPromptStep fails immediately when no bridge is listening", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		// No listener registered for REQUEST_EVENT — simulates subagent extension
@@ -298,13 +345,13 @@ test("executeSubagentPromptStep fails immediately when no bridge is listening", 
 					ctx,
 					currentModel: ctx.model,
 				}),
-			/no subagent runtime responded/i,
+			/no loaded pi-subagents bridge responded/i,
 		);
 	});
 });
 
 test("executeSubagentPromptStep fast-fail error mentions the agent name", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		await assert.rejects(
@@ -317,7 +364,7 @@ test("executeSubagentPromptStep fast-fail error mentions the agent name", async 
 					currentModel: ctx.model,
 				}),
 			(error: Error) => {
-				assert.match(error.message, /no subagent runtime responded/i);
+				assert.match(error.message, /no loaded pi-subagents bridge responded/i);
 				assert.match(error.message, /delegate/);
 				assert.ok(!error.message.includes("do work"), "should not include prompt content in error");
 				return true;
@@ -326,10 +373,21 @@ test("executeSubagentPromptStep fast-fail error mentions the agent name", async 
 	});
 });
 
-test("executeSubagentPromptStep fails when requested agent does not exist", async () => {
-	await withRuntime(async (root) => {
+test("executeSubagentPromptStep preserves missing-agent errors from the loaded bridge", async () => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
+		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
+			const request = data as any;
+			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT, { requestId: request.requestId });
+			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_RESPONSE_EVENT, {
+				...request,
+				messages: [],
+				isError: true,
+				errorText: "Delegated subagent `missing` not found. Available agents: delegate, reviewer.",
+			});
+		});
+
 		await assert.rejects(
 			() =>
 				executeSubagentPromptStep({
@@ -344,18 +402,19 @@ test("executeSubagentPromptStep fails when requested agent does not exist", asyn
 	});
 });
 
-test("executeSubagentPromptStep emits cancel on escape in UI mode", async () => {
-	await withRuntime(async (root) => {
+test("executeSubagentPromptStep emits structured cancel on escape in UI mode", async () => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const { ctx, sendInput } = createInteractiveCtx(root);
-		let cancelledRequestId: string | undefined;
+		let request: any;
+		let cancelPayload: unknown;
 
 		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_CANCEL_EVENT, (data) => {
-			cancelledRequestId = (data as { requestId?: string }).requestId;
+			cancelPayload = data;
 		});
 
 		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
-			const request = data as any;
+			request = data as any;
 			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT, { requestId: request.requestId });
 			setTimeout(() => sendInput("\x1b"), 0);
 		});
@@ -371,23 +430,28 @@ test("executeSubagentPromptStep emits cancel on escape in UI mode", async () => 
 				}),
 			/cancelled/i,
 		);
-		assert.ok(cancelledRequestId);
+		assert.deepEqual(cancelPayload, {
+			requestId: request.requestId,
+			ownerRunId: request.ownerRunId,
+			nodeId: request.nodeId,
+		});
 	});
 });
 
-test("executeSubagentPromptStep emits cancel on abort signal", async () => {
-	await withRuntime(async (root) => {
+test("executeSubagentPromptStep emits structured cancel on abort signal", async () => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		const controller = new AbortController();
-		let cancelledRequestId: string | undefined;
+		let request: any;
+		let cancelPayload: unknown;
 
 		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_CANCEL_EVENT, (data) => {
-			cancelledRequestId = (data as { requestId?: string }).requestId;
+			cancelPayload = data;
 		});
 
 		pi.events.on(PROMPT_TEMPLATE_SUBAGENT_REQUEST_EVENT, (data) => {
-			const request = data as any;
+			request = data as any;
 			pi.events.emit(PROMPT_TEMPLATE_SUBAGENT_STARTED_EVENT, { requestId: request.requestId });
 			setTimeout(() => controller.abort(), 0);
 		});
@@ -404,12 +468,16 @@ test("executeSubagentPromptStep emits cancel on abort signal", async () => {
 				}),
 			/cancelled/i,
 		);
-		assert.ok(cancelledRequestId);
+		assert.deepEqual(cancelPayload, {
+			requestId: request.requestId,
+			ownerRunId: request.ownerRunId,
+			nodeId: request.nodeId,
+		});
 	});
 });
 
 test("executeSubagentPromptStep delegates parallel prompts with per-task cwd, taskPrefix, and aggregate text", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		const workerA = join(root, "worker-a");
@@ -489,7 +557,7 @@ test("executeSubagentPromptStep delegates parallel prompts with per-task cwd, ta
 });
 
 test("executeSubagentPromptStep rejects mixed cwd values when worktree is enabled", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		const workerA = join(root, "worker-a");
@@ -515,7 +583,7 @@ test("executeSubagentPromptStep rejects mixed cwd values when worktree is enable
 });
 
 test("executeSubagentPromptStep prefers aggregate parallel status over first-task tool status", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		ctx.hasUI = true;
@@ -564,7 +632,7 @@ test("executeSubagentPromptStep prefers aggregate parallel status over first-tas
 });
 
 test("executeSubagentPromptStep keeps single-task status running between tool calls", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		ctx.hasUI = true;
@@ -602,7 +670,7 @@ test("executeSubagentPromptStep keeps single-task status running between tool ca
 });
 
 test("executeSubagentPromptStep avoids duplicating single-task output lines from mirrored progress payloads", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let capturedOutput: string[] = [];
@@ -638,7 +706,7 @@ test("executeSubagentPromptStep avoids duplicating single-task output lines from
 });
 
 test("executeSubagentPromptStep keeps identical consecutive output lines from different parallel tasks", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let capturedOutput: string[] = [];
@@ -680,7 +748,7 @@ test("executeSubagentPromptStep keeps identical consecutive output lines from di
 });
 
 test("executeSubagentPromptStep avoids duplicating unchanged task output lines across updates", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let capturedOutput: string[] = [];
@@ -729,7 +797,7 @@ test("executeSubagentPromptStep avoids duplicating unchanged task output lines a
 });
 
 test("executeSubagentPromptStep keeps parallel output history when top-level progress includes recentOutputLines", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let capturedOutput: string[] = [];
@@ -780,7 +848,7 @@ test("executeSubagentPromptStep keeps parallel output history when top-level pro
 });
 
 test("executeSubagentPromptStep preserves per-task model metadata when updates omit model", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let capturedModels: Array<string | undefined> = [];
@@ -829,7 +897,7 @@ test("executeSubagentPromptStep preserves per-task model metadata when updates o
 });
 
 test("executeSubagentPromptStep fails on parallel task errors", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 
@@ -865,7 +933,7 @@ test("executeSubagentPromptStep fails on parallel task errors", async () => {
 });
 
 test("executeSubagentPromptStep prepends taskPreamble for delegated single tasks", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let delegatedTask = "";
@@ -894,7 +962,7 @@ test("executeSubagentPromptStep prepends taskPreamble for delegated single tasks
 });
 
 test("executeSubagentPromptStep prepends taskPreamble for every delegated parallel task", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let delegatedTasks: string[] = [];
@@ -933,7 +1001,7 @@ test("executeSubagentPromptStep prepends taskPreamble for every delegated parall
 });
 
 test("executeSubagentPromptStep ignores taskPreamble when inheritContext is true", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let delegatedTask = "";
@@ -962,7 +1030,7 @@ test("executeSubagentPromptStep ignores taskPreamble when inheritContext is true
 });
 
 test("executeSubagentPromptStep keeps task unchanged when taskPreamble is omitted", async () => {
-	await withRuntime(async (root) => {
+	await withDelegationBridge(async (root) => {
 		const pi = createPi();
 		const ctx = createCtx(root);
 		let delegatedTask = "";

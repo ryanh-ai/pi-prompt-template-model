@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-08-09
+
+### Added
+- Added prompt lifecycle events for template start and finish, including correlated run IDs and completion status. Thanks @chrisgoddard for #17.
+- Added the prompt invocation event channel for external orchestrators. Thanks @chrisgoddard for #18.
+
+### Changed
+- Simplified internal argument parsing, model identity, delegated-progress helpers, chain parsing, frontmatter boolean parsing, and delegated-result rendering without changing behavior.
+- Prompt observer failures now report non-fatal warnings, and delegated live-state reads now return snapshots.
+
+### Fixed
+- Prompt slash commands now wait for active compaction and busy turns before sending their generated prompt, so commands like `/deslop` can be queued safely during compaction.
+- Restored single delegated prompts with pi-subagents 0.43+ by using its structured request, response, and cancellation contract. Thanks @auggie246 for reporting #19.
+
+## [0.11.0] - 2026-08-04
+
+### Changed
+- Added ordered multi-skill support to the `skill` frontmatter field for inline and delegated prompts, including comma-separated and YAML array forms, atomic resolution, full inline context injection, and name/path-only delegated request metadata. Thanks @RotarySC for #13 and @chrisgoddard for the delegated protocol metadata ideas in #12.
+- Updated local Pi development dependencies to `@earendil-works/*` `^0.83.0` while keeping package installs on peer dependencies.
+- Project-local prompt and skill discovery now respects Pi project trust; global prompt and skill locations still load normally.
+- Prompt model selection now honors Pi scoped model restrictions when a session has scoped models configured.
+
+### Fixed
+- Added support for Pi's `max` thinking level in prompt frontmatter and rotation lists.
+- `run-prompt` now throws tool errors for invalid command state or input instead of returning `isError` results.
+- Delegated prompt cancellation now installs terminal input hooks only in TUI mode.
+
+## [0.10.0] - 2026-07-01
+
+### Changed
+- Updated local Pi development dependencies to `@earendil-works/*` `0.80.3` and declared Pi core packages plus `typebox` as peer dependencies for package installs.
+
+### Fixed
+- Inline prompt templates with `restore: true` now restore the previous model and thinking level on the prompt turn's `agent_end`, instead of one unrelated user turn later.
+- Idle `agent_end` events now skip context/model reads when there is no pending restore state or queued `run-prompt` command.
+- Prompt commands now initialize from the active session cwd instead of `process.cwd()`, and extension-owned Pi paths use Pi's current config-directory helpers.
+- Delegated prompt execution now uses the loaded `pi-subagents` event bridge instead of importing `pi-subagents` internals for agent discovery.
+- Prompt templates listed in user or project `settings.json` `prompts` paths now receive this extension's frontmatter handling, including `model`, `thinking`, and `skill`.
+
 ## [0.9.3] - 2026-04-28
 
 ### Fixed

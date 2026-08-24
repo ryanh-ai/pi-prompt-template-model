@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
-import type { Model } from "@mariozechner/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import type { ThinkingLevel } from "@mariozechner/pi-agent-core";
+import type { Model } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	extractChainContextFlag,
 	extractLineupOverrides,
@@ -14,12 +15,12 @@ import {
 	substituteArgs,
 	type LineupOverrideAction,
 	type SubagentOverride,
-} from "./args.js";
-import { parseChainSteps, parseChainDeclaration, type ChainStep, type ChainStepOrParallel, type ParallelChainStep } from "./chain-parser.js";
-import { generateBoomerangSummary, generateChainStepSummary, generateIterationSummary, didIterationMakeChanges, getIterationEntries, wasIterationAborted } from "./loop-utils.js";
-import { selectModelCandidate } from "./model-selection.js";
-import { notify, summarizePromptDiagnostics, diagnosticsFingerprint } from "./notifications.js";
-import { preparePromptExecution, renderPromptForResolvedModel } from "./prompt-execution.js";
+} from "./args.ts";
+import { parseChainSteps, parseChainDeclaration, type ChainStep, type ChainStepOrParallel, type ParallelChainStep } from "./chain-parser.ts";
+import { generateBoomerangSummary, generateChainStepSummary, generateIterationSummary, didIterationMakeChanges, getIterationEntries, getLastAssistantText, wasIterationAborted } from "./loop-utils.ts";
+import { isSameModel, selectModelCandidate } from "./model-selection.ts";
+import { notify, summarizePromptDiagnostics, diagnosticsFingerprint } from "./notifications.ts";
+import { preparePromptExecution, renderPromptForResolvedModel } from "./prompt-execution.ts";
 import {
 	buildPromptCommandDescription,
 	expandCwdPath,
@@ -28,20 +29,35 @@ import {
 	resolveSkillPath,
 	type DelegationLineupSlot,
 	type PromptWithModel,
-} from "./prompt-loader.js";
-import { renderSkillLoaded, type SkillLoadedDetails } from "./skill-loaded-renderer.js";
-import { createToolManager } from "./tool-manager.js";
-import { executeSubagentPromptStep, type DelegatedPromptParallelResult } from "./subagent-step.js";
-import { DEFAULT_SUBAGENT_NAME, PROMPT_TEMPLATE_SUBAGENT_MESSAGE_TYPE } from "./subagent-runtime.js";
-import { renderDelegatedSubagentResult } from "./subagent-renderer.js";
+} from "./prompt-loader.ts";
+import { renderSkillLoaded, type SkillLoadedDetails, type SkillLoadedSkillDetails } from "./skill-loaded-renderer.ts";
+import { createToolManager } from "./tool-manager.ts";
+import { executeSubagentPromptStep, type DelegatedPromptParallelResult } from "./subagent-step.ts";
+import {
+	DEFAULT_SUBAGENT_NAME,
+	PROMPT_TEMPLATE_PROMPT_FINISHED_EVENT,
+	PROMPT_TEMPLATE_PROMPT_INVOKE_ACK_EVENT,
+	PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION,
+	PROMPT_TEMPLATE_PROMPT_INVOKE_REQUEST_EVENT,
+	PROMPT_TEMPLATE_PROMPT_PROTOCOL_VERSION,
+	PROMPT_TEMPLATE_PROMPT_STARTED_EVENT,
+	PROMPT_TEMPLATE_SUBAGENT_MESSAGE_TYPE,
+	type DelegatedSkillBinding,
+	type PromptTemplatePromptFinished,
+	type PromptTemplatePromptInvokeAcknowledgement,
+	type PromptTemplatePromptInvokeRequest,
+	type PromptTemplatePromptStarted,
+	type PromptTemplatePromptStatus,
+} from "./subagent-runtime.ts";
+import { renderDelegatedSubagentResult } from "./subagent-renderer.ts";
 import {
 	PROMPT_TEMPLATE_DETERMINISTIC_COMPLETION_MESSAGE_TYPE,
 	PROMPT_TEMPLATE_DETERMINISTIC_MESSAGE_TYPE,
 	buildDeterministicPreamble,
 	runDeterministicStep,
 	shouldHandoffToLlm,
-} from "./deterministic-step.js";
-import { renderDeterministicCompletion, renderDeterministicResult } from "./deterministic-renderer.js";
+} from "./deterministic-step.ts";
+import { renderDeterministicCompletion, renderDeterministicResult } from "./deterministic-renderer.ts";
 
 interface LoopState {
 	currentIteration: number;
@@ -82,6 +98,37 @@ interface ExecutionErrorState {
 interface PromptStepResult {
 	changed: boolean;
 	text?: string;
+	status?: PromptTemplatePromptStatus;
+}
+
+interface PromptTurnRestore {
+	originalModel: Model<any> | undefined;
+	originalThinking: ThinkingLevel | undefined;
+}
+
+function emitPromptLifecycleEvent(
+	pi: ExtensionAPI,
+	ctx: Pick<ExtensionContext, "hasUI" | "ui"> | undefined,
+	event: typeof PROMPT_TEMPLATE_PROMPT_STARTED_EVENT | typeof PROMPT_TEMPLATE_PROMPT_FINISHED_EVENT,
+	payload: PromptTemplatePromptStarted | PromptTemplatePromptFinished,
+): void {
+	try {
+		pi.events.emit(event, payload);
+	} catch (error) {
+		notify(ctx, `Prompt lifecycle observer failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+	}
+}
+
+function emitPromptInvocationAcknowledgement(
+	pi: ExtensionAPI,
+	ctx: Pick<ExtensionContext, "hasUI" | "ui"> | undefined,
+	payload: PromptTemplatePromptInvokeAcknowledgement,
+): void {
+	try {
+		pi.events.emit(PROMPT_TEMPLATE_PROMPT_INVOKE_ACK_EVENT, payload);
+	} catch (error) {
+		notify(ctx, `Prompt invocation observer failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+	}
 }
 
 const DEFAULT_COMPARE_REVIEWER_TASK = [
@@ -118,7 +165,14 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 	let accumulatedSummaries: string[] = [];
 	let lastDiagnostics = "";
 	let storedCommandCtx: ExtensionCommandContext | null = null;
+	let invocationCtx: ExtensionContext | null = null;
+	let promptActive = false;
+	let compactionWait: Promise<void> | null = null;
+	let resolveCompactionWait: (() => void) | null = null;
+	let compactionReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+	let compactionFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 	const UNLIMITED_LOOP_CAP = 999;
+	const COMPACTION_WAIT_FALLBACK_MS = 5 * 60 * 1000;
 
 	const toolManager = createToolManager(pi, {
 		isActive: () => !!(loopState || chainActive),
@@ -128,11 +182,6 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		},
 		executeCommand: executeToolCommand,
 	});
-
-	function sameModel(a: Model<any> | undefined, b: Model<any> | undefined): boolean {
-		if (!a || !b) return a === b;
-		return a.provider === b.provider && a.id === b.id;
-	}
 
 	function getCurrentModel(ctx: Pick<ExtensionContext, "model">): Model<any> | undefined {
 		return runtimeModel ?? ctx.model;
@@ -147,14 +196,75 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		pi.registerCommand(name, {
 			description: buildPromptCommandDescription(prompts.get(name)!),
 			handler: async (args, ctx) => {
+				await waitForDirectCommandTurn(ctx);
 				await runPromptCommand(name, args, ctx);
 			},
 		});
 	}
 
+	function ensureCompactionWait(signal?: AbortSignal): void {
+		if (!compactionWait) {
+			compactionWait = new Promise((resolve) => {
+				resolveCompactionWait = resolve;
+			});
+			compactionFallbackTimer = setTimeout(clearCompactionWait, COMPACTION_WAIT_FALLBACK_MS);
+		}
+		if (signal?.aborted) {
+			releaseCompactionWait();
+			return;
+		}
+		signal?.addEventListener("abort", releaseCompactionWait, { once: true });
+	}
+
+	function clearCompactionTimers(): void {
+		if (compactionReleaseTimer) clearTimeout(compactionReleaseTimer);
+		if (compactionFallbackTimer) clearTimeout(compactionFallbackTimer);
+		compactionReleaseTimer = undefined;
+		compactionFallbackTimer = undefined;
+	}
+
+	function releaseCompactionWait(): void {
+		if (!compactionWait || !resolveCompactionWait) return;
+		const currentWait = compactionWait;
+		const resolve = resolveCompactionWait;
+		resolveCompactionWait = null;
+		if (compactionReleaseTimer) clearTimeout(compactionReleaseTimer);
+		compactionReleaseTimer = setTimeout(() => {
+			if (compactionWait !== currentWait) return;
+			clearCompactionTimers();
+			compactionWait = null;
+			resolve();
+		}, 0);
+	}
+
+	function clearCompactionWait(): void {
+		clearCompactionTimers();
+		const resolve = resolveCompactionWait;
+		compactionWait = null;
+		resolveCompactionWait = null;
+		resolve?.();
+	}
+
+	async function waitForTrackedCompaction(): Promise<void> {
+		await (compactionWait ?? Promise.resolve());
+	}
+
+	async function waitForActiveTurn(ctx: ExtensionCommandContext): Promise<void> {
+		if (!ctx.signal) return;
+		if (ctx.isIdle()) return;
+		await ctx.waitForIdle();
+	}
+
+	async function waitForDirectCommandTurn(ctx: ExtensionCommandContext): Promise<void> {
+		await waitForTrackedCompaction();
+		await waitForActiveTurn(ctx);
+		await waitForTrackedCompaction();
+	}
+
 	function refreshPrompts(cwd: string, ctx?: ExtensionContext) {
-		const result = loadPromptsWithModel(cwd);
-		const chainResult = loadPromptsWithModel(cwd, true);
+		const promptLoaderOptions = { includeProjectPrompts: ctx ? ctx.isProjectTrusted() : true };
+		const result = loadPromptsWithModel(cwd, false, promptLoaderOptions);
+		const chainResult = loadPromptsWithModel(cwd, true, promptLoaderOptions);
 		prompts = result.prompts;
 		chainPrompts = chainResult.prompts;
 
@@ -168,6 +278,97 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 			notify(ctx, summary, "warning");
 		}
 		lastDiagnostics = fingerprint;
+	}
+
+	function handlePromptInvocation(payload: unknown): void {
+		if (!payload || typeof payload !== "object") return;
+		const candidate = payload as Record<string, unknown>;
+		const requestId = candidate.requestId;
+		const name = candidate.name;
+		if (typeof requestId !== "string" || typeof name !== "string") return;
+		const ctx = invocationCtx;
+
+		if (
+			candidate.protocolVersion !== PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION ||
+			(candidate.args !== undefined && typeof candidate.args !== "string")
+		) {
+			emitPromptInvocationAcknowledgement(pi, ctx, {
+				protocolVersion: PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION,
+				requestId,
+				name,
+				accepted: false,
+				reason: "invalid-request",
+			});
+			return;
+		}
+
+		const request = candidate as unknown as PromptTemplatePromptInvokeRequest;
+		if (!ctx) {
+			emitPromptInvocationAcknowledgement(pi, ctx, {
+				protocolVersion: PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION,
+				requestId: request.requestId,
+				name: request.name,
+				accepted: false,
+				reason: "not-ready",
+			});
+			return;
+		}
+		if (promptActive || loopState !== null || chainActive || !ctx.isIdle()) {
+			emitPromptInvocationAcknowledgement(pi, ctx, {
+				protocolVersion: PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION,
+				requestId: request.requestId,
+				name: request.name,
+				accepted: false,
+				reason: "busy",
+			});
+			return;
+		}
+
+		refreshPrompts(ctx.cwd, ctx);
+		const prompt = prompts.get(request.name);
+		if (!prompt) {
+			emitPromptInvocationAcknowledgement(pi, ctx, {
+				protocolVersion: PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION,
+				requestId: request.requestId,
+				name: request.name,
+				accepted: false,
+				reason: "unknown-template",
+			});
+			return;
+		}
+		if (prompt.chain) {
+			emitPromptInvocationAcknowledgement(pi, ctx, {
+				protocolVersion: PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION,
+				requestId: request.requestId,
+				name: request.name,
+				accepted: false,
+				reason: "chain-template",
+			});
+			return;
+		}
+		if (prompt.boomerang || prompt.loop !== undefined || extractLoopCount(request.args ?? "")) {
+			emitPromptInvocationAcknowledgement(pi, ctx, {
+				protocolVersion: PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION,
+				requestId: request.requestId,
+				name: request.name,
+				accepted: false,
+				reason: "unsupported-context",
+			});
+			return;
+		}
+
+		const runId = randomUUID();
+		promptActive = true;
+		emitPromptInvocationAcknowledgement(pi, ctx, {
+			protocolVersion: PROMPT_TEMPLATE_PROMPT_INVOKE_PROTOCOL_VERSION,
+			requestId: request.requestId,
+			name: request.name,
+			accepted: true,
+			runId,
+		});
+		void runPromptCommand(request.name, request.args ?? "", ctx, runId, true, prompt).catch(() => {
+			// Invocation errors are reported through the lifecycle event and must not become unhandled rejections.
+		});
 	}
 
 	function consumePendingSkillMessage() {
@@ -206,45 +407,108 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		return undefined;
 	}
 
-	function resolveSkillMessage(skillName: string | undefined, cwd: string): SkillMessageResolution {
-		if (!skillName) {
-			return { kind: "none" };
-		}
+	function resolveSkills(skillNames: string[] | undefined, cwd: string, ctx?: ExtensionContext):
+		| { kind: "none" }
+		| { kind: "ready"; skills: SkillLoadedSkillDetails[] }
+		| { kind: "error"; error: string } {
+		if (!skillNames?.length) return { kind: "none" };
 
-		const normalizedSkillName = normalizeSkillName(skillName);
-		if (!normalizedSkillName) {
-			return { kind: "error", error: `Skill "${skillName}" not found` };
-		}
+		const resolvedSkills: SkillLoadedSkillDetails[] = [];
+		for (const skillName of skillNames) {
+			const normalizedSkillName = normalizeSkillName(skillName);
+			if (!normalizedSkillName || !isPathResolvableSkillName(normalizedSkillName)) {
+				return { kind: "error", error: `Skill "${skillName}" not found` };
+			}
 
-		const skillPath =
-			resolveRegisteredSkillPath(skillName) ?? (isPathResolvableSkillName(normalizedSkillName) ? resolveSkillPath(normalizedSkillName, cwd) : undefined);
-		if (!skillPath) {
-			return { kind: "error", error: `Skill "${skillName}" not found` };
-		}
+			const skillPath =
+				resolveRegisteredSkillPath(skillName) ??
+				resolveSkillPath(normalizedSkillName, cwd, { includeProjectSkills: ctx ? ctx.isProjectTrusted() : true });
+			if (!skillPath) {
+				return { kind: "error", error: `Skill "${skillName}" not found` };
+			}
 
-		try {
-			const skillContent = readSkillContent(skillPath);
-			return {
-				kind: "ready",
-				message: {
-					customType: "skill-loaded",
-					content: `<skill name="${normalizedSkillName}">\n${skillContent}\n</skill>`,
-					display: true,
-					details: { skillName: normalizedSkillName, skillContent, skillPath },
+			try {
+				resolvedSkills.push({
+					skillName: normalizedSkillName,
+					skillContent: readSkillContent(skillPath),
+					skillPath,
+				});
+			} catch (error) {
+				return {
+					kind: "error",
+					error: `Failed to read skill "${skillName}": ${error instanceof Error ? error.message : String(error)}`,
+				};
+			}
+		}
+		return { kind: "ready", skills: resolvedSkills };
+	}
+
+	function resolveSkillMessage(skillNames: string[] | undefined, cwd: string, ctx?: ExtensionContext): SkillMessageResolution {
+		const resolution = resolveSkills(skillNames, cwd, ctx);
+		if (resolution.kind !== "ready") return resolution;
+
+		const primarySkill = resolution.skills[0]!;
+		return {
+			kind: "ready",
+			message: {
+				customType: "skill-loaded",
+				content: resolution.skills
+					.map((skill) => `<skill name="${skill.skillName}">\n${skill.skillContent}\n</skill>`)
+					.join("\n\n"),
+				display: true,
+				details: {
+					...primarySkill,
+					...(resolution.skills.length > 1 ? { skills: resolution.skills } : {}),
 				},
-			};
-		} catch (error) {
-			return {
-				kind: "error",
-				error: `Failed to read skill "${skillName}": ${error instanceof Error ? error.message : String(error)}`,
-			};
+			},
+		};
+	}
+
+	function resolveDelegatedSkillBindings(skillNames: string[], cwd: string, ctx: ExtensionContext): DelegatedSkillBinding[] {
+		const resolution = resolveSkills(skillNames, cwd, ctx);
+		if (resolution.kind === "error") throw new Error(resolution.error);
+		if (resolution.kind === "none") return [];
+		return resolution.skills.map((skill) => ({ name: skill.skillName, path: skill.skillPath }));
+	}
+
+	function isCommandContext(ctx: ExtensionContext): ctx is ExtensionCommandContext {
+		const candidate = ctx as Partial<ExtensionCommandContext>;
+		return typeof candidate.waitForIdle === "function" && typeof candidate.navigateTree === "function";
+	}
+
+	// A base ExtensionContext has no waitForIdle, so an invoked prompt polls instead.
+	// Both waits are bounded and abort-aware on purpose: an unbounded wait here does
+	// not merely hang one run, it leaves promptActive set, and PTM then refuses every
+	// later invocation as busy for the lifetime of the session.
+	const INVOKE_TURN_START_TIMEOUT_MS = 60_000;
+	const INVOKE_IDLE_TIMEOUT_MS = 1_800_000;
+
+	async function pollUntil(
+		ctx: ExtensionContext,
+		done: () => boolean,
+		timeoutMs: number,
+		what: string,
+	): Promise<void> {
+		const deadline = Date.now() + timeoutMs;
+		while (!done()) {
+			if (ctx.signal?.aborted) throw new Error(`Prompt invocation aborted while ${what}`);
+			if (Date.now() > deadline) {
+				throw new Error(`Prompt invocation timed out after ${timeoutMs}ms while ${what}`);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 10));
 		}
 	}
 
-	async function waitForTurnStart(ctx: ExtensionContext) {
-		while (ctx.isIdle()) {
-			await new Promise((resolve) => setTimeout(resolve, 10));
+	async function waitForPromptIdle(ctx: ExtensionContext): Promise<void> {
+		if (isCommandContext(ctx)) {
+			await ctx.waitForIdle();
+			return;
 		}
+		await pollUntil(ctx, () => ctx.isIdle(), INVOKE_IDLE_TIMEOUT_MS, "waiting for the run to finish");
+	}
+
+	async function waitForTurnStart(ctx: ExtensionContext) {
+		await pollUntil(ctx, () => !ctx.isIdle(), INVOKE_TURN_START_TIMEOUT_MS, "waiting for the turn to start");
 	}
 
 	function shouldDelegatePrompt(prompt: PromptWithModel, override?: SubagentOverride): boolean {
@@ -258,12 +522,13 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 	async function executePromptStep(
 		prompt: PromptWithModel,
 		args: string[],
-		ctx: ExtensionCommandContext,
+		ctx: ExtensionContext,
 		currentModel: Model<any> | undefined,
 		override?: SubagentOverride,
 		inheritedModel?: Model<any>,
 		taskPreamble?: string,
 		loopContext?: string,
+		promptTurnRestore?: PromptTurnRestore,
 	): Promise<PromptStepResult | "aborted"> {
 		let deterministicPreamble: string | undefined;
 		if (prompt.deterministic) {
@@ -288,7 +553,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 							status: deterministicResult.exitCode === 0 ? "succeeded" : "failed",
 						},
 					});
-					return { changed: false };
+					return { changed: false, status: deterministicResult.exitCode === 0 ? "completed" : "failed" };
 				}
 				deterministicPreamble = deterministicPreambleText;
 			} catch (error) {
@@ -306,6 +571,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 						? await executeSubagentPromptStep({
 							pi,
 							ctx,
+							resolveSkillBindings: (skillNames, cwd) => resolveDelegatedSkillBindings(skillNames, cwd, ctx),
 							currentModel,
 							override,
 							signal: ctx.signal,
@@ -323,6 +589,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 							prompt,
 							args,
 							ctx,
+							resolveSkillBindings: (skillNames, cwd) => resolveDelegatedSkillBindings(skillNames, cwd, ctx),
 							currentModel,
 							override,
 							signal: ctx.signal,
@@ -336,14 +603,14 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 				return { changed: delegated.changed, text: delegated.text };
 			} catch (error) {
 				notify(ctx, error instanceof Error ? error.message : String(error), "error");
-				return { changed: false };
+				return { changed: false, status: ctx.signal?.aborted ? "cancelled" : "failed" };
 			}
 		}
 
 		const prepared =
 			inheritedModel === undefined
-				? await preparePromptExecution(prompt, args, currentModel, ctx.modelRegistry)
-				: await preparePromptExecution(prompt, args, currentModel, ctx.modelRegistry, { inheritedModel });
+				? await preparePromptExecution(prompt, args, currentModel, ctx.modelRegistry, { scopedModels: ctx.scopedModels })
+				: await preparePromptExecution(prompt, args, currentModel, ctx.modelRegistry, { inheritedModel, scopedModels: ctx.scopedModels });
 		if (!prepared) {
 			notify(ctx, `No available model from: ${prompt.models.join(", ")}`, "error");
 			return "aborted";
@@ -357,7 +624,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 			notify(ctx, prepared.warning, "warning");
 		}
 
-		const skillResolution = resolveSkillMessage(prompt.skill, ctx.cwd);
+		const skillResolution = resolveSkillMessage(prompt.skill, ctx.cwd, ctx);
 		if (skillResolution.kind === "error") {
 			notify(ctx, skillResolution.error, "error");
 			return "aborted";
@@ -377,6 +644,17 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		}
 		pendingSkillMessage = skillResolution.kind === "ready" ? skillResolution.message : undefined;
 
+		if (promptTurnRestore) {
+			const currentModel = getCurrentModel(ctx);
+			if (promptTurnRestore.originalModel && currentModel && !isSameModel(promptTurnRestore.originalModel, currentModel)) {
+				previousModel = promptTurnRestore.originalModel;
+				previousThinking = promptTurnRestore.originalThinking;
+			}
+			if (prompt.thinking && previousThinking === undefined && prompt.thinking !== promptTurnRestore.originalThinking) {
+				previousThinking = promptTurnRestore.originalThinking;
+			}
+		}
+
 		const startId = ctx.sessionManager.getLeafId();
 		const effectiveContent = combinedTaskPreamble
 			? `${combinedTaskPreamble}\n\n${prepared.content}`
@@ -384,7 +662,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		const content = loopContext ? `[${loopContext}]\n\n${effectiveContent}` : effectiveContent;
 		pi.sendUserMessage(content);
 		await waitForTurnStart(ctx);
-		await ctx.waitForIdle();
+		await waitForPromptIdle(ctx);
 
 		const entries = getIterationEntries(ctx, startId);
 		if (wasIterationAborted(entries)) return "aborted";
@@ -402,7 +680,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		const shouldRestoreThinking =
 			originalThinking !== undefined && (currentThinking === undefined || currentThinking !== originalThinking);
 
-		if (originalModel && !sameModel(originalModel, currentModel)) {
+		if (originalModel && !isSameModel(originalModel, currentModel)) {
 			const restoredModel = await pi.setModel(originalModel);
 			if (restoredModel) {
 				runtimeModel = originalModel;
@@ -548,12 +826,12 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 	async function resolveCompareBaseModel(
 		prompt: PromptWithModel,
 		currentModel: Model<any> | undefined,
-		ctx: ExtensionCommandContext,
+		ctx: ExtensionContext,
 		modelOverride?: string,
 	): Promise<Model<any> | undefined> {
 		const requestedModels = modelOverride ? [modelOverride] : prompt.models;
 		if (requestedModels.length > 0) {
-			const selected = await selectModelCandidate(requestedModels, currentModel, ctx.modelRegistry);
+			const selected = await selectModelCandidate(requestedModels, currentModel, ctx.modelRegistry, { scopedModels: ctx.scopedModels });
 			if (!selected) {
 				notify(ctx, `No available model from: ${requestedModels.join(", ")}`, "error");
 				return undefined;
@@ -565,14 +843,14 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		return undefined;
 	}
 
-	function resolveCompareCwd(raw: string, ctx: ExtensionCommandContext): string {
+	function resolveCompareCwd(raw: string, ctx: ExtensionContext): string {
 		return expandCwdPath(raw) ?? resolvePath(ctx.cwd, raw);
 	}
 
 	function normalizeLineupCwds(
 		slots: DelegationLineupSlot[],
 		defaultCwd: string,
-		ctx: ExtensionCommandContext,
+		ctx: ExtensionContext,
 	): DelegationLineupSlot[] | undefined {
 		const normalized: DelegationLineupSlot[] = [];
 		for (const slot of slots) {
@@ -716,7 +994,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		name: string,
 		prompt: PromptWithModel,
 		args: string,
-		ctx: ExtensionCommandContext,
+		ctx: ExtensionContext,
 		currentModel: Model<any> | undefined,
 		runtime: { cwd?: string; model?: string; subagentOverride?: SubagentOverride; fork?: boolean },
 	) {
@@ -811,6 +1089,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 			const workerResult = await executeSubagentPromptStep({
 				pi,
 				ctx,
+				resolveSkillBindings: (skillNames, cwd) => resolveDelegatedSkillBindings(skillNames, cwd, ctx),
 				currentModel: baseModel,
 				signal: ctx.signal,
 				worktree: prompt.worktree === true,
@@ -851,6 +1130,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 			const reviewerResult = await executeSubagentPromptStep({
 				pi,
 				ctx,
+				resolveSkillBindings: (skillNames, cwd) => resolveDelegatedSkillBindings(skillNames, cwd, ctx),
 				currentModel: baseModel,
 				signal: ctx.signal,
 				taskPreamble: reviewerPreamble,
@@ -890,13 +1170,14 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 					: successfulReviewerText;
 				pi.sendUserMessage(`[Compare review complete: ${name}]\n\n${finalText}`);
 				await waitForTurnStart(ctx);
-				await ctx.waitForIdle();
+				await waitForPromptIdle(ctx);
 				return;
 			}
 
 			const finalResult = await executeSubagentPromptStep({
 				pi,
 				ctx,
+				resolveSkillBindings: (skillNames, cwd) => resolveDelegatedSkillBindings(skillNames, cwd, ctx),
 				currentModel: baseModel,
 				signal: ctx.signal,
 				taskPreamble: buildFinalApplierPreamble(
@@ -919,14 +1200,14 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 			if (!finalResult?.text) return;
 			pi.sendUserMessage(`[Compare apply complete: ${name}]\n\n${finalResult.text}`);
 			await waitForTurnStart(ctx);
-			await ctx.waitForIdle();
+			await waitForPromptIdle(ctx);
 		} catch (error) {
 			notify(ctx, error instanceof Error ? error.message : String(error), "error");
 		}
 	}
 
 	async function collapseBoomerangPrompt(
-		ctx: ExtensionContext,
+		ctx: ExtensionCommandContext,
 		name: string,
 		targetId: string | null,
 		previousSummaries: string[] = [],
@@ -986,6 +1267,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		let lastDelegatedText: string | undefined;
 		let loopAborted = false;
 		let boomerangPreviousSummaries: string[] = [];
+		let runStatus: PromptTemplatePromptStatus = "completed";
 
 		try {
 			for (let i = 0; i < effectiveMax; i++) {
@@ -1035,9 +1317,11 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 					loopContext,
 				);
 				if (stepResult === "aborted") {
+					runStatus = ctx.signal?.aborted ? "cancelled" : "failed";
 					loopAborted = true;
 					break;
 				}
+				if (stepResult.status && stepResult.status !== "completed") runStatus = stepResult.status;
 				const delegatedStep = shouldDelegatePrompt(iterationPrompt, subagentOverride);
 				if (delegatedStep) {
 					lastDelegatedText = stepResult.text;
@@ -1060,6 +1344,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 					const result = await ctx.navigateTree(anchorId, { summarize: true });
 					freshCollapse = null;
 					if (result.cancelled) {
+						runStatus = "cancelled";
 						loopAborted = true;
 						notify(ctx, "Loop cancelled", "warning");
 						break;
@@ -1067,6 +1352,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 				}
 			}
 		} catch (error) {
+			runStatus = ctx.signal?.aborted ? "cancelled" : "failed";
 			loopErrorState = { hasError: true, error };
 		} finally {
 			loopErrorState = await restoreAfterExecution(
@@ -1099,7 +1385,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 				: `Delegated loop completed ${completedIterations} iteration(s): ${name}`;
 			pi.sendUserMessage(`[${label}]\n\n${lastDelegatedText}`);
 			await waitForTurnStart(ctx);
-			await ctx.waitForIdle();
+			await waitForPromptIdle(ctx);
 		}
 
 		if (!loopErrorState.hasError && !loopAborted && shouldBoomerang) {
@@ -1109,6 +1395,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		if (loopErrorState.hasError) {
 			throw loopErrorState.error;
 		}
+		return runStatus;
 	}
 
 	async function runSharedChainExecution(
@@ -1124,7 +1411,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		chainContextEnabled = false,
 		chainTemplateWorktree = false,
 		cliWorktree = false,
-	) {
+	): Promise<PromptTemplatePromptStatus> {
 		let worktreeEnabled = chainTemplateWorktree || cliWorktree;
 		if (worktreeEnabled && !steps.some(isParallelChainStep)) {
 			notify(ctx, `--worktree ignored: chain has no parallel() steps`, "warning");
@@ -1186,7 +1473,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 			return true;
 		};
 
-		if (!validateChainSteps()) return;
+		if (!validateChainSteps()) return "failed";
 
 		const originalModel = getCurrentModel(ctx);
 		const chainInheritedModel = originalModel;
@@ -1282,6 +1569,7 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 							delegated = await executeSubagentPromptStep({
 								pi,
 								ctx,
+								resolveSkillBindings: (skillNames, cwd) => resolveDelegatedSkillBindings(skillNames, cwd, ctx),
 								currentModel,
 								override: subagentOverride,
 								signal: ctx.signal,
@@ -1454,38 +1742,44 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		if (lastDelegatedText && !chainErrorState.hasError && !chainAborted) {
 			pi.sendUserMessage(`[Delegated chain complete: ${chainStepNames}]\n\n${lastDelegatedText}`);
 			await waitForTurnStart(ctx);
-			await ctx.waitForIdle();
+			await waitForPromptIdle(ctx);
 		}
 
 		if (chainErrorState.hasError) {
 			throw chainErrorState.error;
 		}
+		return chainAborted ? (ctx.signal?.aborted ? "cancelled" : "failed") : "completed";
 	}
 
-	async function runPromptCommand(name: string, args: string, ctx: ExtensionCommandContext) {
-		storedCommandCtx = ctx;
+	async function executePromptCommand(
+		name: string,
+		args: string,
+		ctx: ExtensionContext,
+		resolvedPrompt?: PromptWithModel,
+	): Promise<PromptTemplatePromptStatus> {
+		storedCommandCtx = isCommandContext(ctx) ? ctx : storedCommandCtx;
 		refreshPrompts(ctx.cwd, ctx);
-		const prompt = prompts.get(name);
+		const prompt = resolvedPrompt ?? prompts.get(name);
 		if (!prompt) {
 			notify(ctx, `Prompt "${name}" no longer exists`, "error");
-			return;
+			return "failed";
 		}
 
 		const subagent = extractSubagentOverride(args);
 		const runtimeCwd = subagent.cwd ? expandCwdPath(subagent.cwd) : undefined;
 		if (subagent.cwd && !runtimeCwd) {
 			notify(ctx, `Invalid --cwd path: must be absolute`, "error");
-			return;
+			return "failed";
 		}
 		const argsWithoutSubagent = subagent.args;
 		if (prompt.deterministic) {
 			if (subagent.override || subagent.fork) {
 				notify(ctx, `Deterministic prompts do not support runtime --subagent/--fork in v1`, "error");
-				return;
+				return "failed";
 			}
 			if (extractLoopCount(argsWithoutSubagent)) {
 				notify(ctx, `Deterministic prompts do not support runtime --loop in v1`, "error");
-				return;
+				return "failed";
 			}
 		}
 
@@ -1504,10 +1798,11 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 					fork: subagent.fork,
 				},
 			);
-			return;
+			return ctx.signal?.aborted ? "cancelled" : "completed";
 		}
 
 		if (prompt.chain) {
+			if (!isCommandContext(ctx)) return "failed";
 			if (subagent.model) notify(ctx, `--model is not supported on chain prompts (ignored)`, "warning");
 			if (subagent.fork) notify(ctx, `--fork is not supported on chain prompts (ignored)`, "warning");
 			const worktreeExtraction = extractWorktreeFlag(argsWithoutSubagent);
@@ -1535,15 +1830,15 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 			const { steps, invalidSegments } = parseChainDeclaration(prompt.chain);
 			if (invalidSegments.length > 0) {
 				notify(ctx, `Invalid chain step: ${invalidSegments[0]}`, "error");
-				return;
+				return "failed";
 			}
 			if (steps.length === 0) {
 				notify(ctx, "No templates specified", "error");
-				return;
+				return "failed";
 			}
 
 			const cwdOverride = runtimeCwd ?? prompt.cwd;
-			await runSharedChainExecution(
+			return await runSharedChainExecution(
 				steps,
 				parseCommandArgs(cleanedArgs),
 				totalIterations,
@@ -1557,7 +1852,6 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 				prompt.worktree === true,
 				cliWorktree,
 			);
-			return;
 		}
 
 		const promptOverrides: Partial<Pick<PromptWithModel, "models" | "inheritContext">> = {
@@ -1567,14 +1861,14 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 
 		const loop = extractLoopCount(argsWithoutSubagent);
 		if (loop) {
-			await runPromptLoop(name, loop.args, loop.loopCount, loop.fresh, loop.converge, ctx, subagent.override, runtimeCwd, promptOverrides);
-			return;
+			if (!isCommandContext(ctx)) return "failed";
+			return (await runPromptLoop(name, loop.args, loop.loopCount, loop.fresh, loop.converge, ctx, subagent.override, runtimeCwd, promptOverrides)) ?? "completed";
 		}
 
 		if (prompt.loop !== undefined) {
+			if (!isCommandContext(ctx)) return "failed";
 			const flags = extractLoopFlags(argsWithoutSubagent);
-			await runPromptLoop(name, flags.args, prompt.loop, flags.fresh, flags.converge, ctx, subagent.override, runtimeCwd, promptOverrides);
-			return;
+			return (await runPromptLoop(name, flags.args, prompt.loop, flags.fresh, flags.converge, ctx, subagent.override, runtimeCwd, promptOverrides)) ?? "completed";
 		}
 
 		const effectivePrompt = {
@@ -1587,6 +1881,10 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		};
 		const savedModel = getCurrentModel(ctx);
 		const savedThinking = pi.getThinkingLevel();
+		const isDelegatedPrompt = shouldDelegatePrompt(effectivePrompt, subagent.override);
+		const promptTurnRestore = !isDelegatedPrompt && prompt.restore
+			? { originalModel: savedModel, originalThinking: savedThinking }
+			: undefined;
 		const boomerangTargetId = effectivePrompt.boomerang ? ctx.sessionManager.getLeafId() : null;
 		const stepResult = await executePromptStep(
 			effectivePrompt,
@@ -1594,32 +1892,79 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 			ctx,
 			savedModel,
 			subagent.override,
+			undefined,
+			undefined,
+			undefined,
+			promptTurnRestore,
 		);
-		if (stepResult === "aborted") return;
-		if (shouldDelegatePrompt(effectivePrompt, subagent.override) && stepResult.text) {
+		if (stepResult === "aborted") return ctx.signal?.aborted ? "cancelled" : "failed";
+		if (isDelegatedPrompt && stepResult.text) {
 			pi.sendUserMessage(`[Delegated result: ${name}]\n\n${stepResult.text}`);
 			await waitForTurnStart(ctx);
-			await ctx.waitForIdle();
-		}
-
-		if (!shouldDelegatePrompt(effectivePrompt, subagent.override) && prompt.restore) {
-			const currentModel = getCurrentModel(ctx);
-			if (savedModel && currentModel && !sameModel(savedModel, currentModel)) {
-				previousModel = savedModel;
-				previousThinking = savedThinking;
-			}
-			if (effectivePrompt.thinking && previousThinking === undefined && effectivePrompt.thinking !== savedThinking) {
-				previousThinking = savedThinking;
-			}
+			await waitForPromptIdle(ctx);
 		}
 
 		if (effectivePrompt.boomerang) {
+			if (!isCommandContext(ctx)) return "failed";
 			await collapseBoomerangPrompt(ctx, name, boomerangTargetId);
+		}
+		return stepResult.status ?? (ctx.signal?.aborted ? "cancelled" : "completed");
+	}
+
+	async function runPromptCommand(
+		name: string,
+		args: string,
+		ctx: ExtensionContext,
+		runId = randomUUID(),
+		activeAlready = false,
+		resolvedPrompt?: PromptWithModel,
+	) {
+		if (!activeAlready) promptActive = true;
+		try {
+			if (isCommandContext(ctx)) storedCommandCtx = ctx;
+			refreshPrompts(ctx.cwd, ctx);
+			const prompt = resolvedPrompt ?? prompts.get(name);
+			if (!prompt) {
+				notify(ctx, `Prompt "${name}" no longer exists`, "error");
+				return;
+			}
+
+			const startId = ctx.sessionManager.getLeafId();
+			const started: PromptTemplatePromptStarted = {
+				protocolVersion: PROMPT_TEMPLATE_PROMPT_PROTOCOL_VERSION,
+				runId,
+				name,
+			};
+			emitPromptLifecycleEvent(pi, ctx, PROMPT_TEMPLATE_PROMPT_STARTED_EVENT, started);
+
+			let status: PromptTemplatePromptStatus = "completed";
+			try {
+				status = await executePromptCommand(name, args, ctx, resolvedPrompt);
+			} catch (error) {
+				status = ctx.signal?.aborted ? "cancelled" : "failed";
+				throw error;
+			} finally {
+				const entries = getIterationEntries(ctx, startId);
+				const lastText = getLastAssistantText(entries);
+				const finished: PromptTemplatePromptFinished = {
+					protocolVersion: PROMPT_TEMPLATE_PROMPT_PROTOCOL_VERSION,
+					runId,
+					name,
+					status: ctx.signal?.aborted && status === "completed" ? "cancelled" : status,
+					changed: didIterationMakeChanges(entries),
+					...(lastText ? { lastText } : {}),
+				};
+				emitPromptLifecycleEvent(pi, ctx, PROMPT_TEMPLATE_PROMPT_FINISHED_EVENT, finished);
+			}
+		} finally {
+			promptActive = false;
 		}
 	}
 
 	function resetSessionScopedState(ctx: ExtensionContext) {
+		clearCompactionWait();
 		storedCommandCtx = null;
+		invocationCtx = ctx;
 		pendingSkillMessage = undefined;
 		previousModel = undefined;
 		previousThinking = undefined;
@@ -1629,8 +1974,24 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		refreshPrompts(ctx.cwd, ctx);
 	}
 
+	pi.events.on(PROMPT_TEMPLATE_PROMPT_INVOKE_REQUEST_EVENT, (payload) => {
+		handlePromptInvocation(payload);
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		resetSessionScopedState(ctx);
+	});
+
+	pi.on("session_before_compact", async (event) => {
+		ensureCompactionWait(event.signal);
+	});
+
+	pi.on("session_compact", async () => {
+		releaseCompactionWait();
+	});
+
+	pi.on("session_shutdown", async () => {
+		clearCompactionWait();
 	});
 
 	pi.on("model_select", async (event) => {
@@ -1670,10 +2031,12 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 		if (chainActive) return;
 		if (loopState) return;
 
-		runtimeModel = ctx.model;
-
 		const restoreModel = previousModel;
 		const restoreThinking = previousThinking;
+		if (!restoreModel && restoreThinking === undefined && !toolManager.hasQueuedCommand()) return;
+
+		runtimeModel = ctx.model;
+
 		previousModel = undefined;
 		previousThinking = undefined;
 
@@ -1716,52 +2079,57 @@ export default function promptModelExtension(pi: ExtensionAPI) {
 	});
 
 	async function runChainCommand(args: string, ctx: ExtensionCommandContext) {
-		storedCommandCtx = ctx;
-		refreshPrompts(ctx.cwd, ctx);
+		promptActive = true;
+		try {
+			storedCommandCtx = ctx;
+			refreshPrompts(ctx.cwd, ctx);
 
-		const subagent = extractSubagentOverride(args);
-		const runtimeCwd = subagent.cwd ? expandCwdPath(subagent.cwd) : undefined;
-		if (subagent.cwd && !runtimeCwd) {
-			notify(ctx, `Invalid --cwd path: must be absolute`, "error");
-			return;
-		}
-		const worktreeExtraction = extractWorktreeFlag(subagent.args);
-		const extracted = extractChainContextFlag(worktreeExtraction.args);
-		const loop = extractLoopCount(extracted.args);
-		const cleanedArgs = loop ? loop.args : extracted.args;
+			const subagent = extractSubagentOverride(args);
+			const runtimeCwd = subagent.cwd ? expandCwdPath(subagent.cwd) : undefined;
+			if (subagent.cwd && !runtimeCwd) {
+				notify(ctx, `Invalid --cwd path: must be absolute`, "error");
+				return;
+			}
+			const worktreeExtraction = extractWorktreeFlag(subagent.args);
+			const extracted = extractChainContextFlag(worktreeExtraction.args);
+			const loop = extractLoopCount(extracted.args);
+			const cleanedArgs = loop ? loop.args : extracted.args;
 
-		const { steps, sharedArgs, invalidSegments } = parseChainSteps(cleanedArgs);
-		if (invalidSegments.length > 0) {
-			notify(ctx, `Invalid chain step: ${invalidSegments[0]}`, "error");
-			return;
-		}
-		if (steps.length === 0) {
-			notify(ctx, "No templates specified", "error");
-			return;
-		}
+			const { steps, sharedArgs, invalidSegments } = parseChainSteps(cleanedArgs);
+			if (invalidSegments.length > 0) {
+				notify(ctx, `Invalid chain step: ${invalidSegments[0]}`, "error");
+				return;
+			}
+			if (steps.length === 0) {
+				notify(ctx, "No templates specified", "error");
+				return;
+			}
 
-		await runSharedChainExecution(
-			steps,
-			sharedArgs,
-			loop ? loop.loopCount : 1,
-			loop?.fresh === true,
-			loop?.converge ?? true,
-			true,
-			ctx,
-			subagent.override,
-			runtimeCwd,
-			extracted.chainContext,
-			false,
-			worktreeExtraction.worktree,
-		);
+			await runSharedChainExecution(
+				steps,
+				sharedArgs,
+				loop ? loop.loopCount : 1,
+				loop?.fresh === true,
+				loop?.converge ?? true,
+				true,
+				ctx,
+				subagent.override,
+				runtimeCwd,
+				extracted.chainContext,
+				false,
+				worktreeExtraction.worktree,
+			);
+		} finally {
+			promptActive = false;
+		}
 	}
 
-	refreshPrompts(process.cwd());
 	if (toolManager.isEnabled()) toolManager.ensureRegistered();
 
 	pi.registerCommand("chain-prompts", {
 		description: "Chain prompt templates sequentially [template -> template -> ...]",
 		handler: async (args, ctx) => {
+			await waitForDirectCommandTurn(ctx);
 			await runChainCommand(args, ctx);
 		},
 	});
